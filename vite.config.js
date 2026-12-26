@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite';
 
-// base: './' — сборка работает и в корне домена, и в подпапке
-// (например, GitHub Pages: https://<user>.github.io/gosportalarizonalove/)
+// base: '/gosportalarizonalove/' — абсолютный путь для GitHub Pages проекта
+// https://andrewwelmart-code.github.io/gosportalarizonalove/
+// (надёжнее относительного './' при открытии вложенных URL и 404-страниц)
 export default defineConfig({
-  base: './',
+  base: '/gosportalarizonalove/',
   build: {
     target: 'es2020',
     sourcemap: false

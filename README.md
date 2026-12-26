@@ -48,7 +48,7 @@ npm run build      # production-сборка в dist/
 npm run preview    # предпросмотр production-сборки
 ```
 
-`dist/` содержит готовый статический сайт с относительными путями (`base: './'`), поэтому его можно разместить в корне домена или в подпапке (например, GitHub Pages `/gosportalarizonalove/`).
+`dist/` содержит готовый статический сайт с базовым путём `base: '/gosportalarizonalove/'` (подпапка GitHub Pages `https://andrewwelmart-code.github.io/gosportalarizonalove/`). Если сайт будет размещён в корне другого домена или в другой подпапке, поменяйте значение `base` в `vite.config.js` и пересоберите проект.
 
 ## Публикация на GitHub Pages
 
