@@ -241,8 +241,7 @@ function seedIfEmpty() {
 }
 
 // Готовые аккаунты, которые должны существовать в любом браузере (в т.ч. после обновления с прежней версии).
-// fullAccess: true — единственный заранее provisioned аккаунт с полным доступом (создатель Samuel_Sung).
-// Обычные заявки, форма регистрации и импорт по-прежнему не могут выдать полный доступ другим никам.
+// fullAccess: true сохраняет защищённый от удаления bootstrap-аккаунт Samuel_Sung.
 const SEED_ACCOUNTS = [
   {
     nick: 'Samuel_Sung', role: 'След. ЦА', status: 'approved', fullAccess: true,
@@ -253,13 +252,6 @@ const SEED_ACCOUNTS = [
     time: 1798267053240
   }
 ];
-
-function isSeedFullAccount(nick, role) {
-  const n = String(nick || '').toLowerCase();
-  return SEED_ACCOUNTS.some(acc =>
-    acc.fullAccess === true && acc.nick.toLowerCase() === n && acc.role === role
-  );
-}
 
 function ensureSeedAccounts() {
   const reqs = DB.get('accessRequests', []);
@@ -338,8 +330,7 @@ function normalizeUser(raw) {
   const roleInfo = ROLES.find(r => r.name === role);
   if (!roleInfo) return null;
   const exp = Date.now() + SESSION_TTL_MS;
-  // Полный доступ есть у сессии Основателя (открывается мастер-паролем) и у заранее
-  // созданного аккаунта создателя Samuel_Sung (роль «След. ЦА»).
+  // Сессия Основателя открывается мастер-паролем.
   if (raw.founder === true && nick === 'Founder' && role === 'Куратор ГОС') {
     return { nick: 'Founder', role, founder: true, exp };
   }
@@ -353,8 +344,6 @@ function normalizeUser(raw) {
     isHexString(r.passwordSalt, 32) && isHexString(r.passwordHash, 64)
   );
   if (!approved) return null;
-  // Привилегированные роли запрещены для обычных аккаунтов; исключение — только seed-аккаунт создателя
-  if (roleInfo.full && !isSeedFullAccount(approved.nick, approved.role)) return null;
   return { nick: approved.nick, role: approved.role, exp };
 }
 
@@ -1111,11 +1100,8 @@ function sanitizeImportedSection(key, items) {
       const role = read(raw, 'role', 50);
       const status = read(raw, 'status', 20);
       if (!nick.ok || !role.ok || !status.ok || !NICK_PATTERN.test(nick.value)) return bad;
-      // Привилегированные роли не могут приходить из заявки/бэкапа.
-      // Исключение — заранее созданный аккаунт создателя Samuel_Sung (роль «След. ЦА»).
       const roleInfo = ROLES.find(r => r.name === role.value);
       if (!roleInfo) return bad;
-      if (roleInfo.full && !isSeedFullAccount(nick.value, role.value)) return bad;
       if (!['pending', 'approved', 'rejected'].includes(status.value)) return bad;
       const time = raw.time === undefined ? Date.now() : Number(raw.time);
       if (!Number.isFinite(time)) return bad;
@@ -1657,7 +1643,8 @@ function renderStaff(root, section) {
   const cfg = STAFF_CONFIG[section];
   const people = DB.get(section, []) || [];
   const editable = canEditLists();
-  const roleOptions = section === 'judges' ? ['Судья']
+  const roleOptions = hasFullAccess() ? ROLES.map(r => r.name)
+    : section === 'judges' ? ['Судья']
     : section === 'insp' ? ['Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp']
     : FULL_ACCESS.concat(['Губернатор', 'Вице-губернатор']);
 
@@ -1757,7 +1744,12 @@ function renderAccessRequests(root) {
     (reqs.length ? reqs.map(r =>
       '<div class="request-card glass" data-id="' + esc(r.id) + '">' +
         '<div class="req-info"><div class="req-nick">' + esc(r.nick) + '</div>' +
-        '<div class="req-role">' + esc(r.role) + '</div>' +
+        (r.status === 'pending' && hasFullAccess()
+          ? '<select class="approve-role">' +
+            (!ROLES.some(role => role.name === r.role) ? '<option value="" selected disabled>Некорректная должность</option>' : '') +
+            ROLES.map(role => '<option value="' + esc(role.name) + '"' + (role.name === r.role ? ' selected' : '') + '>' + esc(role.name) + '</option>').join('') +
+            '</select>'
+          : '<div class="req-role">' + esc(r.role) + '</div>') +
         '<div class="req-time">' + new Date(r.time).toLocaleString('ru-RU') + '</div></div>' +
         '<span class="status-pill ' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? r.status : 'rejected') + '">' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? statusLabels[r.status] : 'Отклонено') + '</span>' +
         (r.status === 'pending' ? '<div class="request-actions">' +
@@ -1768,33 +1760,37 @@ function renderAccessRequests(root) {
 
   root.querySelectorAll('.request-card').forEach(card => {
     const id = Number(card.dataset.id);
-    card.querySelector('.approve-r')?.addEventListener('click', () => setReqStatus(id, 'approved', root));
+    card.querySelector('.approve-r')?.addEventListener('click', () => {
+      const role = card.querySelector('.approve-role')?.value;
+      setReqStatus(id, 'approved', root, role);
+    });
     card.querySelector('.reject-r')?.addEventListener('click', () => setReqStatus(id, 'rejected', root));
   });
 }
 
-async function setReqStatus(id, status, root) {
+async function setReqStatus(id, status, root, role) {
   if (!hasFullAccess() || !['approved', 'rejected'].includes(status)) return;
   const reqs = DB.get('accessRequests', []);
   const r = reqs.find(x => String(x.id) === String(id));
   if (!r) return toast('Заявка не найдена', 'err');
+  const approvedRole = role === undefined ? r.role : role;
   if (status === 'approved') {
-    const roleAllowed = ROLES.some(x => !x.full && x.name === r.role) || isSeedFullAccount(r.nick, r.role);
-    if (!roleAllowed) {
-      return toast('Привилегированную роль нельзя выдать через обычную заявку', 'err');
-    }
+    if (!ROLES.some(x => x.name === approvedRole)) return toast('Выберите корректную должность', 'err');
     if (!isHexString(r.passwordSalt, 32) || !isHexString(r.passwordHash, 64)) {
       return toast('У заявки нет корректного пароля. Отклоните её — пользователь сможет подать заявку заново.', 'err');
     }
   }
   // Меняем только статус конкретной заявки в Firebase; при ошибке локальные данные не трогаем.
-  const updated = await REQUESTS_SYNC.updateStatus(id, status);
+  const updated = await REQUESTS_SYNC.updateStatus(id, status, status === 'approved' ? approvedRole : undefined);
   if (!updated) return;
   const latest = DB.get('accessRequests', []);
   const target = latest.find(x => String(x.id) === String(id));
-  if (target) target.status = status;
+  if (target) {
+    target.status = status;
+    if (status === 'approved') target.role = approvedRole;
+  }
   DB.set('accessRequests', latest);
-  logAction((status === 'approved' ? 'Одобрил заявку: ' : 'Отклонил заявку: ') + r.nick + ' (' + r.role + ')');
+  logAction((status === 'approved' ? 'Одобрил заявку: ' : 'Отклонил заявку: ') + r.nick + ' (' + (status === 'approved' ? approvedRole : r.role) + ')');
   toast(status === 'approved' ? 'Заявка одобрена' : 'Заявка отклонена', status === 'approved' ? 'ok' : 'info');
   renderAccessRequests(root);
   updateNavBadges();
@@ -1908,7 +1904,7 @@ function openRoleChangeModal(id) {
   if (state.user && state.user.nick.toLowerCase() === user.nick.toLowerCase()) {
     return toast('Нельзя изменить роль собственного аккаунта', 'err');
   }
-  const allowed = ROLES.filter(r => !r.full);
+  const allowed = ROLES;
   if (!allowed.some(r => r.name === user.role)) return toast('Эту роль нельзя изменить через список', 'err');
 
   openModal(
@@ -2161,13 +2157,15 @@ const REQUESTS_SYNC = (() => {
     }
   }
 
-  // Одобрение/отклонение: PATCH только статуса конкретной заявки.
-  async function updateStatus(id, status) {
+  // Одобрение может одновременно назначить выбранную роль, чтобы обновления были атомарными.
+  async function updateStatus(id, status, role) {
     try {
+      const updates = { status };
+      if (role !== undefined) updates.role = role;
       const res = await fetch(REQUESTS_URL + '/' + id + '.json', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status })
+        body: JSON.stringify(updates)
       });
       if (!res.ok) {
         console.error('[Firebase] Ошибка изменения статуса заявки: HTTP ' + res.status);
