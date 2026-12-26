@@ -113,6 +113,7 @@ const SECTION_ACCESS = {
   admins:      { title: 'Список Администрации', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
   chat:        { title: 'Связь со следящими',   roles: ['Судья', 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
   accessReq:   { title: 'Заявки на доступ',     roles: FULL_ACCESS,                                            edit: true },
+  allUsers:    { title: 'Весь список',          roles: ROLES.map(r => r.name),                                 edit: true },
   helpDesk:    { title: 'Помощь модерации',     roles: FULL_ACCESS,                                            edit: true },
   logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false }
 };
@@ -130,6 +131,7 @@ const NAV_ICONS = {
   admins:     '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
   chat:       '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   accessReq:  '<path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/>',
+  allUsers:   '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>',
   helpDesk:   '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .3c0 1.5-2.5 2-2.5 3.5"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/>',
   logs:       '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>'
 };
@@ -625,7 +627,8 @@ function initAuthScreen() {
     const latest = DB.get('accessRequests', []);
     latest.push(newReq);
     DB.set('accessRequests', latest);
-    sessionStorage.setItem('gosPortal_pending', JSON.stringify({ nick, role }));
+    // Сохраняем ожидание в localStorage: по нему фоновая проверка автоматически войдёт после одобрения.
+    savePendingLogin({ nick, role });
     showPending({ nick, role });
   });
 
@@ -688,8 +691,9 @@ function initAuthScreen() {
   $('#loginNick').addEventListener('input', refreshLoginLocks);
   setInterval(refreshLoginLocks, 500);
   $('#pendingBackBtn').addEventListener('click', () => {
-    sessionStorage.removeItem('gosPortal_pending');
+    clearPendingLogin();
     showScreen('authScreen');
+    refreshLoginLocks();
   });
 
   $('#helpModBtn').addEventListener('click', openHelpModal);
@@ -704,8 +708,8 @@ function initAuthScreen() {
     } catch {}
     localStorage.removeItem('gosPortal_session');
   }
-  const pending = sessionStorage.getItem('gosPortal_pending');
-  if (pending) { try { showPending(JSON.parse(pending)); return; } catch {} }
+  const pending = getPendingLogin();
+  if (pending) { showPending(pending); return; }
   showScreen('authScreen');
   refreshLoginLocks();
 }
@@ -716,10 +720,124 @@ function showScreen(id) {
   });
 }
 
+/* ---------- Ожидание одобрения заявки и автоматический вход ---------- */
+const PENDING_LOGIN_KEY = 'gosPortal_pendingLogin';
+
+function savePendingLogin(info) {
+  const nick = clip(info && info.nick, 32).trim();
+  const role = clip(info && info.role, 64);
+  if (!nick || !ROLES.some(r => r.name === role)) return null;
+  const data = { nick, role };
+  try { localStorage.setItem(PENDING_LOGIN_KEY, JSON.stringify(data)); } catch {}
+  // Старый ключ в sessionStorage поддерживаем для совместимости уже открытых вкладок.
+  try { sessionStorage.setItem('gosPortal_pending', JSON.stringify(data)); } catch {}
+  return data;
+}
+
+function getPendingLogin() {
+  const sources = [
+    { storage: localStorage, key: PENDING_LOGIN_KEY },
+    { storage: sessionStorage, key: 'gosPortal_pending' }
+  ];
+  for (const { storage, key } of sources) {
+    try {
+      const raw = storage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const nick = typeof parsed?.nick === 'string' ? parsed.nick.trim() : '';
+      const role = typeof parsed?.role === 'string' ? parsed.role : '';
+      if (nick && ROLES.some(r => r.name === role)) {
+        if (storage === sessionStorage) {
+          try { localStorage.setItem(PENDING_LOGIN_KEY, JSON.stringify({ nick, role })); } catch {}
+        }
+        return { nick, role };
+      }
+      storage.removeItem(key);
+    } catch {
+      try { storage.removeItem(key); } catch {}
+    }
+  }
+  return null;
+}
+
+function clearPendingLogin() {
+  try { localStorage.removeItem(PENDING_LOGIN_KEY); } catch {}
+  try { sessionStorage.removeItem('gosPortal_pending'); } catch {}
+}
+
 function showPending(info) {
+  const pending = savePendingLogin(info) || info;
   showScreen('pendingScreen');
   $('#pendingInfo').innerHTML =
-    '<b>Ник:</b> ' + esc(info.nick) + '<br><b>Должность:</b> ' + esc(info.role);
+    '<b>Ник:</b> ' + esc(pending.nick) + '<br><b>Должность:</b> ' + esc(pending.role);
+}
+
+// Вызывается после каждого успешного опроса Firebase. Пока игрок на экране ожидания,
+// следим за его заявкой: одобрили — автоматически входим, отклонили — возвращаем форму входа.
+function checkPendingLogin() {
+  if (state.user) return false;
+  const pendingScreen = $('#pendingScreen');
+  if (!pendingScreen || pendingScreen.classList.contains('hidden')) return false;
+  const pending = getPendingLogin();
+  if (!pending) return false;
+
+  const reqs = DB.get('accessRequests', []);
+  if (!Array.isArray(reqs)) return false;
+  const mine = reqs
+    .filter(r => r && typeof r === 'object' && typeof r.nick === 'string' &&
+      r.nick.toLowerCase() === pending.nick.toLowerCase())
+    .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0))[0];
+  if (!mine) return false;
+
+  if (mine.status === 'approved') {
+    clearPendingLogin();
+    const exp = Date.now() + SESSION_TTL_MS;
+    const ok = enterApp({ nick: mine.nick, role: mine.role, exp });
+    if (!ok) {
+      showScreen('authScreen');
+      refreshLoginLocks();
+      return true;
+    }
+    clearLoginGuard(loginGuardId(mine.nick));
+    toast('Ваша заявка одобрена! Вход выполнен.', 'ok');
+    render();
+    return true;
+  }
+
+  if (mine.status === 'rejected') {
+    clearPendingLogin();
+    showScreen('authScreen');
+    refreshLoginLocks();
+    toast('Ваша заявка отклонена модерацией.', 'err');
+    return true;
+  }
+  return false;
+}
+
+// Если у активного пользователя отозвали доступ или сменили роль в Firebase,
+// завершаем его сессию при ближайшем опросе.
+function enforceCurrentSession() {
+  if (!state.user) return true;
+  if (state.user.founder === true && state.user.nick === 'Founder') return true;
+  const reqs = DB.get('accessRequests', []);
+  const valid = Array.isArray(reqs) && reqs.some(r =>
+    r && typeof r === 'object' && typeof r.nick === 'string' &&
+    r.nick.toLowerCase() === state.user.nick.toLowerCase() &&
+    r.status === 'approved' && r.role === state.user.role &&
+    isHexString(r.passwordSalt, 32) && isHexString(r.passwordHash, 64)
+  );
+  if (valid) return true;
+
+  const nick = state.user.nick;
+  state.user = null;
+  state.currentSection = 'dashboard';
+  state.currentTicket = null;
+  try { localStorage.removeItem('gosPortal_session'); } catch {}
+  closeModal();
+  showScreen('authScreen');
+  refreshLoginLocks();
+  toast('Доступ для ' + nick + ' отозван или роль изменена. Войдите снова.', 'err');
+  return false;
 }
 
 function enterApp(rawUser) {
@@ -733,6 +851,7 @@ function enterApp(rawUser) {
   state.user = user;
   state.currentSection = 'dashboard';
   state.currentTicket = null;
+  clearPendingLogin();
   localStorage.setItem('gosPortal_session', JSON.stringify(user));
   showScreen('appScreen');
   $('#userNick').textContent = user.nick;
@@ -839,7 +958,7 @@ function render() {
   const renderers = {
     lawsuits: renderLawsuits, checks: renderChecks, orgQuestions: renderOrgQuestions, judges: renderStaff,
     insp: renderStaff, admins: renderStaff, chat: renderChat,
-    accessReq: renderAccessRequests, helpDesk: renderHelpDesk, logs: renderLogs
+    accessReq: renderAccessRequests, allUsers: renderAllUsers, helpDesk: renderHelpDesk, logs: renderLogs
   };
   if (section === 'dashboard') renderDashboard(content);
   else (renderers[section] || renderDashboard)(content, section);
@@ -1681,6 +1800,170 @@ async function setReqStatus(id, status, root) {
   updateNavBadges();
 }
 
+/* ============================  ВЕСЬ СПИСОК ПОЛЬЗОВАТЕЛЕЙ  ============================ */
+function roleGroupInfo(role) {
+  const info = ROLES.find(r => r.name === role);
+  if (!info) return { group: 'Другая роль', cls: 'violet', full: false };
+  let cls = 'violet';
+  if (info.full) cls = 'err';
+  else if (info.group === 'Руководство') cls = 'warn';
+  else if (info.group === 'Отдел инспекции') cls = 'ok';
+  return { group: info.group, cls, full: info.full };
+}
+
+function isSeedAccountRecord(r) {
+  return Boolean(r && typeof r.nick === 'string' &&
+    SEED_ACCOUNTS.some(acc => acc.nick.toLowerCase() === r.nick.toLowerCase()));
+}
+
+function getAllApprovedUsers() {
+  return (DB.get('accessRequests', []) || [])
+    .filter(r => r && typeof r === 'object' && r.status === 'approved' && typeof r.nick === 'string')
+    .slice()
+    .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0));
+}
+
+function allUsersRowsHtml(list, canManage) {
+  const cols = canManage ? 4 : 3;
+  if (!list.length) {
+    return '<tr><td colspan="' + cols + '" style="text-align:center;color:var(--muted);padding:30px">Пользователи не найдены</td></tr>';
+  }
+  return list.map(r => {
+    const meta = roleGroupInfo(r.role);
+    const time = Number(r.time);
+    const dateStr = Number.isFinite(time) && time > 0 ? new Date(time).toLocaleString('ru-RU') : '—';
+    let actions = '';
+    if (canManage) {
+      if (isSeedAccountRecord(r)) {
+        actions = '<td style="white-space:nowrap"><span class="badge violet" title="Служебный аккаунт создателя защищён от изменения роли и удаления">Защищённый аккаунт</span></td>';
+      } else {
+        actions = '<td style="white-space:nowrap"><div style="display:flex;gap:7px;flex-wrap:wrap">' +
+          '<button type="button" class="btn btn-outline btn-sm role-change-btn" data-id="' + esc(r.id) + '">Сменить роль</button>' +
+          '<button type="button" class="btn btn-danger btn-sm revoke-user-btn" data-id="' + esc(r.id) + '">Отозвать доступ</button>' +
+          '</div></td>';
+      }
+    }
+    return '<tr data-user-id="' + esc(r.id) + '">' +
+      '<td><div style="display:flex;align-items:center;gap:10px">' +
+        '<div class="avatar" style="width:36px;height:36px;border-radius:10px;font-size:12px">' + esc(initials(r.nick)) + '</div>' +
+        '<b style="font-family:Montserrat">' + esc(r.nick) + '</b></div></td>' +
+      '<td><div style="font-weight:700;font-family:Montserrat;font-size:12.5px">' + esc(r.role) + '</div>' +
+        '<span class="badge ' + meta.cls + '" style="margin-top:5px;padding:3px 9px;font-size:10.5px">' + esc(meta.group) + '</span></td>' +
+      '<td style="white-space:nowrap;color:var(--muted);font-size:12.5px">' + esc(dateStr) + '</td>' +
+      actions + '</tr>';
+  }).join('');
+}
+
+function paintAllUsers(root) {
+  const tbody = root.querySelector('#allUsersBody');
+  if (!tbody) return;
+  const input = root.querySelector('#allUsersSearch');
+  const query = (input ? input.value : '').trim().toLowerCase();
+  const all = getAllApprovedUsers();
+  const list = query ? all.filter(r => {
+    const meta = roleGroupInfo(r.role);
+    return [r.nick, r.role, meta.group].some(v => String(v || '').toLowerCase().includes(query));
+  }) : all;
+  const canManage = hasFullAccess();
+  tbody.innerHTML = allUsersRowsHtml(list, canManage);
+  const count = root.querySelector('#allUsersCount');
+  if (count) count.textContent = query
+    ? 'Найдено: ' + list.length + ' из ' + all.length
+    : 'Всего пользователей: ' + all.length;
+  if (!canManage) return;
+  tbody.querySelectorAll('.role-change-btn').forEach(btn => {
+    btn.addEventListener('click', () => openRoleChangeModal(btn.dataset.id));
+  });
+  tbody.querySelectorAll('.revoke-user-btn').forEach(btn => {
+    btn.addEventListener('click', () => revokeUserAccess(btn.dataset.id));
+  });
+}
+
+function renderAllUsers(root) {
+  const canManage = hasFullAccess();
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.allUsers.title) + '</h2>' +
+    '<p>Все одобренные пользователи портала. ' +
+    (canManage ? 'Вы можете менять роли и отзывать доступ — изменения сохраняются в Firebase.' : 'Просмотр списка пользователей.') +
+    '</p></div>' +
+    '<div class="ls-toolbar glass" style="flex-direction:row;align-items:center;flex-wrap:wrap;gap:12px">' +
+      '<input type="text" id="allUsersSearch" placeholder="Поиск по нику или должности..." autocomplete="off" maxlength="100" style="flex:1;min-width:220px">' +
+      '<span class="ls-count" id="allUsersCount"></span>' +
+    '</div>' +
+    '<div class="table-wrap"><table><thead><tr>' +
+      '<th>Ник</th><th>Должность / группа</th><th>Дата одобрения / регистрации</th>' +
+      (canManage ? '<th>Действия</th>' : '') +
+    '</tr></thead><tbody id="allUsersBody"></tbody></table></div>';
+  const input = root.querySelector('#allUsersSearch');
+  if (input) input.addEventListener('input', () => paintAllUsers(root));
+  paintAllUsers(root);
+}
+
+function openRoleChangeModal(id) {
+  if (!hasFullAccess()) return;
+  const reqs = DB.get('accessRequests', []);
+  const user = reqs.find(x => x && String(x.id) === String(id) && x.status === 'approved');
+  if (!user) return toast('Пользователь не найден', 'err');
+  if (isSeedAccountRecord(user)) return toast('Роль защищённого аккаунта изменить нельзя', 'err');
+  if (state.user && state.user.nick.toLowerCase() === user.nick.toLowerCase()) {
+    return toast('Нельзя изменить роль собственного аккаунта', 'err');
+  }
+  const allowed = ROLES.filter(r => !r.full);
+  if (!allowed.some(r => r.name === user.role)) return toast('Эту роль нельзя изменить через список', 'err');
+
+  openModal(
+    '<h3>Сменить роль</h3>' +
+    '<p class="modal-sub">Пользователь: <b>' + esc(user.nick) + '</b></p>' +
+    '<form id="allRoleForm">' +
+      '<label style="font-size:12px;color:var(--muted)">Новая должность</label>' +
+      '<select id="allRoleSelect">' + allowed.map(r =>
+        '<option value="' + esc(r.name) + '"' + (r.name === user.role ? ' selected' : '') + '>' + esc(r.name) + ' — ' + esc(r.group) + '</option>'
+      ).join('') + '</select>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+      '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>'
+  );
+  const cancel = $('#cancelM');
+  if (cancel) cancel.addEventListener('click', closeModal);
+  const form = $('#allRoleForm');
+  if (!form) return;
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!hasFullAccess()) return;
+    const newRole = $('#allRoleSelect')?.value || '';
+    if (!allowed.some(r => r.name === newRole)) return toast('Выберите корректную должность', 'err');
+    if (newRole === user.role) { closeModal(); return; }
+    const saved = await REQUESTS_SYNC.updateRole(user.id, newRole);
+    if (!saved) return;
+    const latest = DB.get('accessRequests', []);
+    const target = latest.find(x => x && String(x.id) === String(user.id));
+    if (target) target.role = newRole;
+    DB.set('accessRequests', latest);
+    logAction('Изменил роль пользователя ' + user.nick + ': ' + user.role + ' → ' + newRole);
+    closeModal();
+    toast('Роль пользователя обновлена', 'ok');
+    render();
+  });
+}
+
+async function revokeUserAccess(id) {
+  if (!hasFullAccess()) return;
+  const reqs = DB.get('accessRequests', []);
+  const user = reqs.find(x => x && String(x.id) === String(id) && x.status === 'approved');
+  if (!user) return toast('Пользователь не найден', 'err');
+  if (isSeedAccountRecord(user)) return toast('Доступ защищённого аккаунта отозвать нельзя', 'err');
+  if (state.user && state.user.nick.toLowerCase() === user.nick.toLowerCase()) {
+    return toast('Нельзя отозвать доступ у собственного аккаунта', 'err');
+  }
+  if (!confirm('Отозвать доступ у ' + user.nick + '? Аккаунт будет удалён из списка пользователей и Firebase.')) return;
+  const deleted = await REQUESTS_SYNC.deleteRequest(user.id);
+  if (!deleted) return;
+  const latest = DB.get('accessRequests', []);
+  DB.set('accessRequests', latest.filter(x => !x || String(x.id) !== String(user.id)));
+  logAction('Отозвал доступ: ' + user.nick + ' (' + user.role + ')');
+  toast('Доступ пользователя ' + user.nick + ' отозван', 'ok');
+  render();
+}
+
 /* ============================  ПОМОЩЬ МОДЕРАЦИИ (ПАНЕЛЬ)  ============================ */
 function renderHelpDesk(root) {
   const items = (DB.get('helpRequests', []) || []).slice().sort((a, b) => b.time - a.time);
@@ -1900,6 +2183,46 @@ const REQUESTS_SYNC = (() => {
     }
   }
 
+  // Смена роли пользователя из вкладки «Весь список»: PATCH только поля role.
+  async function updateRole(id, role) {
+    try {
+      const res = await fetch(REQUESTS_URL + '/' + id + '.json', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role })
+      });
+      if (!res.ok) {
+        console.error('[Firebase] Ошибка изменения роли пользователя: HTTP ' + res.status);
+        toast('Ошибка изменения роли: сервер вернул ' + res.status + '. Попробуйте ещё раз.', 'err');
+        return false;
+      }
+      console.log('[Firebase] Роль пользователя ' + id + ' обновлена: ' + role + ' (PATCH HTTP ' + res.status + ')');
+      return true;
+    } catch (e) {
+      console.error('[Firebase] Ошибка сети при изменении роли пользователя:', e);
+      toast('Ошибка сети: не удалось изменить роль. Проверьте интернет и попробуйте ещё раз.', 'err');
+      return false;
+    }
+  }
+
+  // Отзыв доступа: удаляет только конкретную запись аккаунта из Firebase.
+  async function deleteRequest(id) {
+    try {
+      const res = await fetch(REQUESTS_URL + '/' + id + '.json', { method: 'DELETE' });
+      if (!res.ok) {
+        console.error('[Firebase] Ошибка отзыва доступа: HTTP ' + res.status);
+        toast('Ошибка отзыва доступа: сервер вернул ' + res.status + '. Попробуйте ещё раз.', 'err');
+        return false;
+      }
+      console.log('[Firebase] Аккаунт ' + id + ' удалён из заявок (DELETE HTTP ' + res.status + ')');
+      return true;
+    } catch (e) {
+      console.error('[Firebase] Ошибка сети при отзыве доступа:', e);
+      toast('Ошибка сети: не удалось отозвать доступ. Проверьте интернет и попробуйте ещё раз.', 'err');
+      return false;
+    }
+  }
+
   function refreshUI() {
     if (!state.user) return;
     const active = document.activeElement;
@@ -1931,7 +2254,10 @@ const REQUESTS_SYNC = (() => {
       // в другой вкладке того же браузера localStorage общий, и экран мог не обновиться.
       const known = lastRequestsJson === null ? before : lastRequestsJson;
       lastRequestsJson = after;
-      if (known !== after) refreshUI();
+      // Сначала проверяем экран ожидания (автовход/отказ), затем актуальность текущей сессии.
+      const pendingHandled = checkPendingLogin();
+      const sessionValid = enforceCurrentSession();
+      if (!pendingHandled && sessionValid && known !== after) refreshUI();
     } catch (e) {
       console.error('[Firebase] Ошибка сети при получении заявок:', e);
     } finally {
@@ -1945,7 +2271,7 @@ const REQUESTS_SYNC = (() => {
     pollTimer = setInterval(pullRequests, POLL_INTERVAL_MS);
   }
 
-  return { createRequest, updateStatus, pullRequests, start };
+  return { createRequest, updateStatus, updateRole, deleteRequest, pullRequests, start };
 })();
 
 /* ============================  СТАРТ  ============================ */
