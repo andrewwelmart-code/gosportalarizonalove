@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https://*.firebaseio.com https://*.googleapis.com; img-src 'self' data: blob:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<meta name="description" content="Закрытый портал государственных структур Arizona RP: справочник по искам, график проверок, вопросы к проверкам организаций, списки сотрудников и связь со следящими.">
+<meta name="theme-color" content="#0d0914">
+<title>ГОС Портал — Arizona RP</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d0914'/%3E%3Ctext x='32' y='42' font-family='Arial,sans-serif' font-weight='900' font-size='24' text-anchor='middle' fill='%23ff1e56'%3E%D0%93%D0%9E%D0%A1%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<noscript><div style="padding:24px;text-align:center;font-family:sans-serif;color:#fff;background:#0d0914">Для работы портала необходимо включить JavaScript.</div></noscript>
+
+<!-- ============ ЭКРАН АВТОРИЗАЦИИ ============ -->
+<div id="authScreen" class="auth-wrapper hidden">
+  <div class="auth-bg-orbs">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+  <div class="auth-card glass">
+    <div class="auth-logo">
+      <div class="logo-mark">ГОС</div>
+      <h1>Портал Государственных Структур</h1>
+      <p class="auth-sub">Arizona RP — внутренняя система координации</p>
+    </div>
+
+    <!-- Вход по нику (для уже одобренных) -->
+    <form id="loginForm" class="auth-form">
+      <label>Уже одобрены? Вход по Nick_Name и паролю</label>
+      <input type="text" id="loginNick" placeholder="Nick_Name" autocomplete="username" maxlength="32" required>
+      <input type="password" id="loginPassword" placeholder="Пароль" autocomplete="current-password" minlength="8" maxlength="100" required>
+      <button type="submit" class="btn btn-outline">Войти</button>
+      <div id="loginLockMsg" class="login-lock hidden" role="alert" aria-live="polite" style="text-align:center;font-size:12.5px;font-weight:600;line-height:1.5;color:#ff8fa3"></div>
+    </form>
+
+    <div class="divider"><span>или подайте заявку</span></div>
+
+    <!-- Заявка на доступ -->
+    <form id="applyForm" class="auth-form">
+      <label>Игровой Nick_Name</label>
+      <input type="text" id="applyNick" placeholder="Например: Ivan_Petrov" autocomplete="off" maxlength="32" required>
+      <label>Придумайте пароль (минимум 8 символов)</label>
+      <input type="password" id="applyPassword" placeholder="Не менее 8 символов" autocomplete="new-password" minlength="8" maxlength="100" required>
+      <label>Ваша должность</label>
+      <select id="applyRole"></select>
+      <button type="submit" class="btn btn-primary">Отправить заявку</button>
+    </form>
+
+    <button id="founderBtn" class="btn btn-ghost full-w hidden" type="button" hidden>Вход для Основателя</button>
+    <div id="founderLockMsg" class="login-lock hidden" role="alert" aria-live="polite" style="margin-top:8px;text-align:center;font-size:12.5px;font-weight:600;line-height:1.5;color:#ff8fa3"></div>
+  </div>
+
+  <button id="helpModBtn" class="help-fab">Помощь модерации / Проблемы со входом</button>
+</div>
+
+<!-- ============ ЭКРАН ОЖИДАНИЯ ============ -->
+<div id="pendingScreen" class="auth-wrapper hidden">
+  <div class="auth-bg-orbs">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+  </div>
+  <div class="auth-card glass pending-card">
+    <div class="pending-icon">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+    </div>
+    <h2>Ожидание одобрения модерацией</h2>
+    <p class="pending-text">Ваша заявка на доступ отправлена.<br>Следящие рассмотрят её в ближайшее время.</p>
+    <div id="pendingInfo" class="pending-info glass"></div>
+    <button id="pendingBackBtn" class="btn btn-outline full-w">Вернуться на главную</button>
+  </div>
+  <button id="helpModBtn2" class="help-fab">Помощь модерации / Проблемы со входом</button>
+</div>
+
+<!-- ============ ОСНОВНОЕ ПРИЛОЖЕНИЕ ============ -->
+<div id="appScreen" class="app-shell hidden">
+  <aside class="sidebar glass" id="sidebar">
+    <div class="side-brand">
+      <div class="logo-mark sm">ГОС</div>
+      <span>Портал Arizona RP</span>
+    </div>
+    <nav id="sideNav" class="side-nav"></nav>
+    <div class="side-user">
+      <div class="user-chip glass">
+        <div id="userNick" class="user-nick"></div>
+        <div id="userRole" class="user-role"></div>
+      </div>
+      <button id="logoutBtn" class="btn btn-ghost full-w">Выйти</button>
+    </div>
+  </aside>
+
+  <button id="burger" class="burger" aria-label="Меню">
+    <span></span><span></span><span></span>
+  </button>
+
+  <main id="mainContent" class="main-content"></main>
+</div>
+
+<!-- ============ МОДАЛЬНЫЕ ОКНА И ТОСТЫ ============ -->
+<div id="modalRoot" class="modal-overlay hidden"></div>
+<div id="toastRoot" class="toast-root"></div>
+
+<script type="module" src="script.js"></script>
+</body>
+</html>

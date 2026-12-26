@@ -1,0 +1,1869 @@
+/* ============================================================================
+   ГОС ПОРТАЛ — Arizona RP | script.js
+   ============================================================================
+   ХРАНЕНИЕ ДАННЫХ (localStorage)
+   Все данные (заявки, справочники, графики, чат) хранятся в localStorage
+   браузера — они сохраняются при обновлении страницы, но видны только
+   на вашем компьютере/браузере.
+
+   КАК СДЕЛАТЬ САЙТ ОБЩИМ ДЛЯ ВСЕХ ИГРОКОВ ПО ССЫЛКЕ (Google Firebase):
+   1. Зайдите на https://console.firebase.google.com и создайте бесплатный
+      проект (кнопка "Add project").
+   2. В проекте: Build → Realtime Database → Create Database → режим
+      "Start in test mode" (бесплатно).
+   3. На странице проекта (шестерёнка → Project settings → Your apps)
+      добавьте Web App и скопируйте конфигурацию (apiKey, databaseURL, ...).
+   4. Вставьте конфигурацию вместо заглушки ниже и реализуйте чтение/запись
+      через firebase.database(). Пример замены функций БД:
+
+      // Вместо  db.get(KEY)          →  firebase.database().ref(KEY).once('value')
+      // Вместо  db.set(KEY, value)   →  firebase.database().ref(KEY).set(value)
+
+      JSON-структура данных не меняется — достаточно заменить два
+      метода в объекте DB ниже, и сайт станет общим для всех.
+   ============================================================================ */
+
+// Защита от встраивания портала в чужие iframe (кликджекинг).
+// Если страницу открыли во фрейме — пытаемся «вырваться» наверх, иначе скрываем содержимое.
+if (window.top !== window.self) {
+  try { window.top.location = window.self.location; }
+  catch { document.documentElement.style.display = 'none'; }
+  throw new Error('Встраивание портала во фрейм запрещено');
+}
+
+// Мастер-пароль Основателя не хранится в открытом виде: только PBKDF2-хэш и соль.
+// Вход Основателя дополнительно защищён блокировкой после 5 неудачных попыток.
+const FOUNDER_AUTH = Object.freeze({
+  salt: '5f488f26d19aa87f1a943790435c4589',
+  hash: '4d7e75ea2fd0c50e7beb8be120872c60537e39ad8bcc0e848bfea3ec18f6e5a0'
+});
+
+/* Firebase Realtime Database Security Rules (copy to Realtime Database > Rules).
+   Issue auth.token.role/fullAccess claims only from a trusted server using the
+   Firebase Admin SDK; never let a client write its own role or claims.
+   Adapt the paths and ownership fields to the data model before enabling cloud
+   storage. Keep the default deny rules and validate the final rules in the
+   Firebase Rules Simulator.
+   {
+     "rules": {
+       ".read": false,
+       ".write": false,
+       "profiles": {
+         "$uid": {
+           ".read": "auth != null && (auth.uid === $uid || auth.token.fullAccess === true)",
+           ".write": "auth != null && auth.uid === $uid && !data.exists()",
+           ".validate": "newData.hasChildren(['nick', 'role']) && newData.child('role').val() === auth.token.role"
+         }
+       },
+       "accessRequests": {
+         "$requestId": {
+           ".read": "auth != null && auth.token.fullAccess === true",
+           ".write": "auth != null && (( !data.exists() && newData.child('uid').val() === auth.uid && newData.child('status').val() === 'pending') || auth.token.fullAccess === true)"
+         }
+       },
+       "helpRequests": {
+         "$requestId": {
+           ".read": "auth != null && (auth.token.fullAccess === true || data.child('uid').val() === auth.uid)",
+           ".write": "auth != null && (auth.token.fullAccess === true || (!data.exists() && newData.child('uid').val() === auth.uid))"
+         }
+       },
+       "chatTickets": {
+         "$ticketId": {
+           ".read": "auth != null && (auth.token.fullAccess === true || data.child('ownerUid').val() === auth.uid)",
+           ".write": "auth != null && (auth.token.fullAccess === true || (!data.exists() && newData.child('ownerUid').val() === auth.uid))"
+         }
+       },
+       "lawsuits": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
+       "checks": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
+       "orgQuestions": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
+       "judges": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
+       "insp": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
+       "admins": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
+       "announcements": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
+       "logs": { ".read": "auth != null && auth.token.fullAccess === true", ".write": "auth != null && auth.token.fullAccess === true" }
+     }
+   }
+*/
+
+/* =======================  КОНФИГУРАЦИЯ БАЗЫ ДАННЫХ  ======================= */
+const DB_CONFIG = {
+  // Префикс ключей localStorage (можно поменять, чтобы сбросить все данные)
+  storagePrefix: 'gosPortal_',
+
+  // --- Настройки для будущего подключения Firebase (шаги 1–4 в шапке файла) ---
+  firebase: {
+    enabled: false,               // поставьте true после добавления конфига
+    config: {
+      apiKey: 'ВАШ_API_KEY',
+      authDomain: 'ВАШ_ПРОЕКТ.firebaseapp.com',
+      databaseURL: 'https://ВАШ_ПРОЕКТ-default-rtdb.firebaseio.com',
+      projectId: 'ВАШ_ПРОЕКТ'
+    }
+  }
+};
+
+const NICK_PATTERN = /^[A-Z][a-zA-Z]+_[A-Z][a-zA-Z]+$/;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // сессия действует 12 часов
+const COOLDOWN_MS = 30_000;
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_HASH_ITERATIONS = 150_000; // PBKDF2-HMAC-SHA256, не менее 100 000 итераций
+const PASSWORD_HASH_BITS = 256;
+function hexToBytes(hex) {
+  const clean = String(hex || '');
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(clean)) return null;
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+const textHash = async (value, salt) => {
+  // Соль хранится как 16 случайных байт в hex (32 символа)
+  const saltBytes = hexToBytes(salt) || new TextEncoder().encode(String(salt));
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(String(value)), 'PBKDF2', false, ['deriveBits']
+  );
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBytes, iterations: PASSWORD_HASH_ITERATIONS, hash: 'SHA-256' },
+    keyMaterial,
+    PASSWORD_HASH_BITS
+  );
+  return Array.from(new Uint8Array(derived), byte => byte.toString(16).padStart(2, '0')).join('');
+};
+function makeSalt() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+function checkCooldown(key) {
+  const storageKey = 'gosPortal_cooldown_' + key;
+  const lastSent = Number(localStorage.getItem(storageKey)) || 0;
+  const remaining = COOLDOWN_MS - (Date.now() - lastSent);
+  if (remaining > 0) {
+    toast('Подождите ' + Math.ceil(remaining / 1000) + ' сек. перед следующей отправкой', 'err');
+    return false;
+  }
+  localStorage.setItem(storageKey, String(Date.now()));
+  return true;
+}
+
+const ROLES = [
+  { name: 'Куратор ГОС',          group: 'Высшая администрация / Следящие', full: true },
+  { name: 'ГС ГОС',               group: 'Высшая администрация / Следящие', full: true },
+  { name: 'ЗГС ГОС',              group: 'Высшая администрация / Следящие', full: true },
+  { name: 'След. ГОС',            group: 'Высшая администрация / Следящие', full: true },
+  { name: 'ГС ЦА',                group: 'Высшая администрация / Следящие', full: true },
+  { name: 'ЗГС ЦА',               group: 'Высшая администрация / Следящие', full: true },
+  { name: 'След. ЦА',             group: 'Высшая администрация / Следящие', full: true },
+  { name: 'Губернатор',           group: 'Руководство',                     full: false },
+  { name: 'Вице-губернатор',      group: 'Руководство',                     full: false },
+  { name: 'Судья',                group: 'Судейская коллегия',              full: false },
+  { name: 'Глава Insp',           group: 'Отдел инспекции',                 full: false },
+  { name: 'Зам. Главы Insp',      group: 'Отдел инспекции',                 full: false },
+  { name: 'Сотрудник отдела Insp',group: 'Отдел инспекции',                 full: false }
+];
+
+const FULL_ACCESS = ROLES.filter(r => r.full).map(r => r.name);
+
+// Какой раздел какие роли видят
+const SECTION_ACCESS = {
+  lawsuits:    { title: 'Справочник по искам',  roles: [...FULL_ACCESS, 'Судья'],                              edit: true },
+  checks:      { title: 'График проверок',      roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
+  orgQuestions:{ title: 'Вопросы к проверкам организациям', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
+  judges:      { title: 'Список Судей',         roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья'], edit: true },
+  insp:        { title: 'Список сотрудников Insp', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
+  admins:      { title: 'Список Администрации', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
+  chat:        { title: 'Связь со следящими',   roles: ['Судья', 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
+  accessReq:   { title: 'Заявки на доступ',     roles: FULL_ACCESS,                                            edit: true },
+  helpDesk:    { title: 'Помощь модерации',     roles: FULL_ACCESS,                                            edit: true },
+  logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false }
+};
+
+// Следящие (полный доступ) тоже видят чат — в режиме ответов
+SECTION_ACCESS.chat.roles = [...SECTION_ACCESS.chat.roles, ...FULL_ACCESS];
+
+const NAV_ICONS = {
+  dashboard:  '<path d="M3 12l9-9 9 9"/><path d="M5 10v10h14V10"/>',
+  lawsuits:   '<path d="M12 3v18"/><path d="M5 7l7-4 7 4v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10z"/>',
+  checks:     '<path d="M8 2v4M16 2v4"/><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M3 10h18"/>',
+  orgQuestions: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2h6v2"/><path d="M9.5 10.5a2.5 2.5 0 0 1 5 .3c0 1.6-2.5 2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.6" fill="currentColor"/>',
+  judges:     '<path d="M12 3l2 5h5l-4 4 1.5 5.5L12 15l-4.5 2.5L9 12 5 8h5z"/>',
+  insp:       '<circle cx="11" cy="7" r="4"/><path d="M4 21v-2a7 7 0 0 1 14 0v2"/><path d="M16 3l4 4M20 3l-4 4"/>',
+  admins:     '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  chat:       '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  accessReq:  '<path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/>',
+  helpDesk:   '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .3c0 1.5-2.5 2-2.5 3.5"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/>',
+  logs:       '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>'
+};
+
+const WEEK_DAYS = ['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота','Воскресенье'];
+const CHECK_STATUSES = ['Запланирована','Проведяется','Проведена','Отменена'];
+
+/* ============================  СЛОЙ ХРАНЕНИЯ  ============================ */
+const DB_ARRAY_KEYS = ['accessRequests', 'helpRequests', 'lawsuits', 'checks', 'orgQuestions', 'judges', 'insp', 'admins', 'chatTickets', 'logs'];
+const DB = {
+  get(key, fallback) {
+    const fb = fallback !== undefined ? fallback : (DB_ARRAY_KEYS.includes(key) ? [] : undefined);
+    try {
+      const raw = localStorage.getItem(DB_CONFIG.storagePrefix + key);
+      if (raw === null || raw === 'undefined') return fb;
+      const parsed = JSON.parse(raw);
+      if (parsed === null || parsed === undefined) return fb;
+      // Защита от повреждённых данных: массив ждём массивом, объект — объектом
+      if (Array.isArray(fb) && !Array.isArray(parsed)) return fb;
+      if (fb && typeof fb === 'object' && !Array.isArray(fb) && (typeof parsed !== 'object' || Array.isArray(parsed))) return fb;
+      return parsed;
+    } catch { return fb; }
+  },
+  set(key, value) {
+    localStorage.setItem(DB_CONFIG.storagePrefix + key, JSON.stringify(value));
+  }
+};
+
+/* ============================  СОСТОЯНИЕ  ============================ */
+let state = {
+  user: null,           // { nick, role }
+  currentSection: 'dashboard',
+  currentTicket: null
+};
+
+const SEED = {
+  accessRequests: [
+    { id: 1, nick: 'Mikhail_Volkov', role: 'Судья', status: 'pending', time: Date.now() - 3600e3 },
+    { id: 2, nick: 'Anna_Smirnova',  role: 'Сотрудник отдела Insp', status: 'pending', time: Date.now() - 7200e3 },
+    // Готовый аккаунт создателя: Samuel_Sung, роль «След. ЦА» (полный доступ).
+    // Пароль не хранится в открытом виде: только PBKDF2-HMAC-SHA256, 150 000 итераций.
+    { id: 3, nick: 'Samuel_Sung', role: 'След. ЦА', status: 'approved', time: Date.now() - 1800e3,
+      passwordSalt: '41e2671d89a93a0edc188d3ddf2be19d',
+      passwordHash: '5b47b54625d535615c2b489aa2a0183394332d1b1a0e08cad6fd93f8085d7328' }
+  ],
+  helpRequests: [
+    { id: 1, nick: 'Ivan_Test', message: 'Не могу войти — пишет, что заявка на рассмотрении уже сутки.', status: 'open', time: Date.now() - 5400e3, reply: '' }
+  ],
+  lawsuits: [
+    { id: 1, title: 'Принятие иска (постановление суда)', category: 'Окружной суд', body: '[center][b][color=#FF0000]ОКРУЖНОЙ СУД ОКРУГА БЛЭЙН[/color][/b]\n[b]штат Сан-Андреас[/b][/center]\n\n[b]ИСТЕЦ:[/b] Nick_Name\n[b]ОТВЕТЧИК:[/b] Nick_Name\n[b]ДАТА ПОДАЧИ:[/b] ДД.ММ.ГГГГ\n\n[hr][/hr]\n\nЗаседание состоялось. Выслушав стороны и изучив представленные доказательства, суд\n[b]ПОСТАНОВИЛ:[/b]\n\n1. Иск Nick_Name к Nick_Name удовлетворить полностью.\n2. Взыскать с ответчика компенсацию в размере $______ в пользу истца.\n3. Решение вступает в законную силу с момента его опубликования.\n\n[hr][/hr]\n\n[b]Судья Окружного суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' },
+    { id: 2, title: 'Отказ в принятии иска (определение)', category: 'Окружной суд', body: '[center][b][color=#FF0000]ОКРУЖНОЙ СУД ОКРУГА БЛЭЙН[/color][/b]\n[b]штат Сан-Андреас[/b][/center]\n\n[b]ИСТЕЦ:[/b] Nick_Name\n[b]ОТВЕТЧИК:[/b] Nick_Name\n\n[hr][/hr]\n\nРассмотрев иск и приложенные материалы, суд установил, что заявленные требования не соответствуют правилам подачи исков (отсутствуют доказательства / неверное оформление / истёк срок давности).\n\nНа основании изложенного суд\n[b]ОПРЕДЕЛИЛ:[/b]\n\n1. Возвратить иск заявителю без рассмотрения.\n2. Разъяснить истцу право на повторное обращение после устранения недостатков.\n\n[hr][/hr]\n\n[b]Судья Окружного суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' },
+    { id: 3, title: 'Закрытие дела (верховный суд)', category: 'Верховный суд', body: '[center][b][color=#8B0000]ВЕРХОВНЫЙ СУД ШТАТА САН-АНДРЕАС[/color][/b][/center]\n\n[b]ЗАЯВИТЕЛЬ:[/b] Nick_Name\n[b]СУД ПЕРВОЙ ИНСТАНЦИИ:[/b] Окружной суд округа Блэйн\n[b]НОМЕР ДЕЛА:[/b] №_____\n\n[hr][/hr]\n\nПроверив материалы дела и доводы апелляционной жалобы, Верховный Суд\n[b]ПОСТАНОВИЛ:[/b]\n\n1. Решение Окружного суда округа Блэйн по делу №_____ оставить без изменения.\n2. Апелляционную жалобу Nick_Name — без удовлетворения.\n3. Дело считать закрытым. Дальнейшему обжалованию не подлежит.\n\n[hr][/hr]\n\n[b]Председатель Верховного Суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' }
+  ],
+  checks: [
+    { id: 1, day: 'Понедельник', fraction: 'Полиция LS',   time: '18:00', insp: 'Mikhail_Volkov', status: 'Запланирована' },
+    { id: 2, day: 'Среда',       fraction: 'Больница LS',  time: '20:00', insp: 'Anna_Smirnova',  status: 'Проведена' },
+    { id: 3, day: 'Пятница',     fraction: 'Правительство',time: '19:30', insp: 'Mikhail_Volkov', status: 'Запланирована' }
+  ],
+  orgQuestions: [
+    { id: 1, title: 'Общие вопросы при проверке Полиции LS', category: 'Полиция LS', body: '[center][b]ПРОВЕРКА: ПОЛИЦИЯ LS[/b][/center]\n\n[b]1. Устав и регламент[/b]\n— Актуальная версия устава размещена в Discord фракции?\n— Соблюдается ли субординация между сотрудниками?\n\n[b]2. Работа с гражданами[/b]\n— Как оформляется задержание и разъясняются права?\n— Ведётся ли учёт розыска и отчётов?\n\n[b]3. Вооружение и транспорт[/b]\n— Исправность служебного транспорта и наличие номеров.\n— Учёт выданного вооружения и боеприпасов.' },
+    { id: 2, title: 'Блиц-опрос сотрудников Полиции LS', category: 'Полиция LS', body: '[b]Вопросы сотруднику:[/b]\n\n1. Какие основания для задержания гражданина?\n2. В каких случаях разрешено применение огнестрельного оружия?\n3. Порядок действий при задержании вооружённого преступника.\n4. Кому подчиняется сотрудник во время патруля?\n5. Как правильно составить рапорт о применении оружия?' },
+    { id: 3, title: 'Общие вопросы при проверке Больницы LS', category: 'Больница LS', body: '[center][b]ПРОВЕРКА: БОЛЬНИЦА LS[/b][/center]\n\n[b]1. Приём пациентов[/b]\n— Соблюдается ли порядок регистрации обращений?\n— Оказывается ли помощь в экстренных случаях без очереди?\n\n[b]2. Медикаменты и оборудование[/b]\n— Ведётся ли учёт медикаментов?\n— Исправно ли медицинское оборудование?\n\n[b]3. Документация[/b]\n— Как заполняется история болезни?\n— Есть ли график дежурств сотрудников?' },
+    { id: 4, title: 'Проверка Правительства: документы и приёмы', category: 'Правительство', body: '[center][b]ПРОВЕРКА: ПРАВИТЕЛЬСТВО[/b][/center]\n\n[b]1. Нормативные акты[/b]\n— Актуальны ли действующие постановления и указы?\n— Доступны ли они для ознакомления сотрудникам?\n\n[b]2. Приём граждан[/b]\n— Соблюдается ли график приёма?\n— Фиксируются ли обращения и жалобы?\n\n[b]3. Взаимодействие с организациями[/b]\n— Как организовано взаимодействие с Полицией и Больницей?' },
+    { id: 5, title: 'Иные организации: общий шаблон проверки', category: 'Прочее', body: '[b]Общий шаблон для проверки организации:[/b]\n\n1. Актуальность устава и внутренних регламентов.\n2. Проверка состава и распределения обязанностей.\n3. Знание сотрудниками базовых регламентов.\n4. Ведение документации и отчётности.\n5. Материально-техническая база.\n6. Выявленные нарушения и сроки их устранения.' }
+  ],
+  judges: [
+    { id: 1, nick: 'Viktor_Kramov',   role: 'Судья', vk: 'vk.com/kramov', discord: 'kramov#0001', strikes: 0 },
+    { id: 2, nick: 'Elena_Vishnevskaya', role: 'Судья', vk: 'vk.com/vishnev', discord: 'vish#7777', strikes: 1 }
+  ],
+  insp: [
+    { id: 1, nick: 'Mikhail_Volkov', role: 'Глава Insp',           vk: 'vk.com/volkov',  discord: 'volkov#1111', strikes: 0 },
+    { id: 2, nick: 'Anna_Smirnova',  role: 'Зам. Главы Insp',      vk: 'vk.com/smirnova',discord: 'anna#2222',   strikes: 0 },
+    { id: 3, nick: 'Denis_Orlov',    role: 'Сотрудник отдела Insp',vk: 'vk.com/orlov',   discord: 'orlov#3333',  strikes: 2 }
+  ],
+  admins: [
+    { id: 1, nick: 'Artem_Glava',  role: 'ГС ЦА',            vk: 'vk.com/glava',   discord: 'glava#0001', strikes: 0 },
+    { id: 2, nick: 'Sergey_Sled',  role: 'След. ГОС',        vk: 'vk.com/sled',    discord: 'sled#0002',  strikes: 0 },
+    { id: 3, nick: 'Olga_Kurator', role: 'Куратор ГОС',      vk: 'vk.com/kurator', discord: 'kurator#03', strikes: 1 }
+  ],
+  announcements: 'Добро пожаловать на портал ГОС! Здесь публикуются объявления следящих: график заседаний, проверки и важные распоряжения. Следите за обновлениями.',
+  chatTickets: [
+    { id: 1, authorNick: 'Elena_Vishnevskaya', authorRole: 'Судья', subject: 'Вопрос по графику заседаний', createdAt: Date.now() - 86400e3,
+      messages: [
+        { from: 'user', nick: 'Elena_Vishnevskaya', role: 'Судья', text: 'Здравствуйте! Когда будет обновлён график заседаний?', time: Date.now() - 86400e3 },
+        { from: 'admin', nick: 'Artem_Glava', role: 'ГС ЦА', text: 'Здравствуйте. График обновим до конца недели.', time: Date.now() - 86000e3 }
+      ] }
+  ],
+  logs: [],
+  nextIds: { access: 4, help: 2, lawsuits: 4, checks: 4, orgQuestions: 6, judges: 3, insp: 4, admins: 4, tickets: 2, logs: 1 }
+};
+
+function seedIfEmpty() {
+  for (const key of Object.keys(SEED)) {
+    const val = DB.get(key, null);
+    if (val === null) {
+      localStorage.removeItem(DB_CONFIG.storagePrefix + key);
+      DB.set(key, SEED[key]);
+    }
+  }
+}
+
+// Готовые аккаунты, которые должны существовать в любом браузере (в т.ч. после обновления с прежней версии).
+// fullAccess: true — единственный заранее provisioned аккаунт с полным доступом (создатель Samuel_Sung).
+// Обычные заявки, форма регистрации и импорт по-прежнему не могут выдать полный доступ другим никам.
+const SEED_ACCOUNTS = [
+  {
+    nick: 'Samuel_Sung', role: 'След. ЦА', status: 'approved', fullAccess: true,
+    passwordSalt: '41e2671d89a93a0edc188d3ddf2be19d',
+    passwordHash: '5b47b54625d535615c2b489aa2a0183394332d1b1a0e08cad6fd93f8085d7328'
+  }
+];
+
+function isSeedFullAccount(nick, role) {
+  const n = String(nick || '').toLowerCase();
+  return SEED_ACCOUNTS.some(acc =>
+    acc.fullAccess === true && acc.nick.toLowerCase() === n && acc.role === role
+  );
+}
+
+function ensureSeedAccounts() {
+  const reqs = DB.get('accessRequests', []);
+  if (!Array.isArray(reqs)) return;
+  let changed = false;
+  for (const acc of SEED_ACCOUNTS) {
+    const existing = reqs.find(r => r && typeof r.nick === 'string' && r.nick.toLowerCase() === acc.nick.toLowerCase());
+    if (!existing) {
+      reqs.push({
+        id: nextId('access'), nick: acc.nick, role: acc.role, status: acc.status,
+        passwordSalt: acc.passwordSalt, passwordHash: acc.passwordHash, time: Date.now()
+      });
+      changed = true;
+    } else if (
+      existing.status !== acc.status || existing.role !== acc.role ||
+      existing.passwordSalt !== acc.passwordSalt || existing.passwordHash !== acc.passwordHash
+    ) {
+      existing.role = acc.role;
+      existing.status = acc.status;
+      existing.passwordSalt = acc.passwordSalt;
+      existing.passwordHash = acc.passwordHash;
+      changed = true;
+    }
+  }
+  if (changed) DB.set('accessRequests', reqs);
+}
+
+seedIfEmpty();
+ensureSeedAccounts();
+
+function nextId(key) {
+  const store = DB.get('nextIds', { ...SEED.nextIds });
+  const id = Number.isSafeInteger(Number(store[key])) ? Number(store[key]) : 100;
+  store[key] = id + 1;
+  DB.set('nextIds', store);
+  return id;
+}
+
+function logAction(action) {
+  if (!state.user || !action) return;
+  const logs = DB.get('logs', []) || [];
+  logs.unshift({
+    id: nextId('logs'),
+    time: Date.now(),
+    nick: state.user.nick,
+    role: state.user.role,
+    action
+  });
+  if (logs.length > 1000) logs.length = 1000;
+  DB.set('logs', logs);
+}
+
+/* ============================  ХЕЛПЕРЫ UI  ============================ */
+const $ = sel => document.querySelector(sel);
+function escapeHTML(str) {
+  return String(str ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+const esc = escapeHTML;
+const clip = (value, max) => String(value ?? '').slice(0, max);
+const isHexString = (value, len) => typeof value === 'string' && value.length === len && /^[0-9a-f]+$/i.test(value);
+const initials = nick => String(nick || '?').split('_')[0].slice(0, 2).toUpperCase();
+
+// Проверяем объект пользователя из сессии: только известная роль и корректный ник.
+// Служебный флаг test (старый служебный вход) больше не принимается.
+function normalizeUser(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.test === true) return null;
+  if (raw.exp !== undefined && (!Number.isFinite(Number(raw.exp)) || Number(raw.exp) <= Date.now())) return null;
+  const nick = typeof raw.nick === 'string' ? raw.nick.trim() : '';
+  const role = typeof raw.role === 'string' ? raw.role : '';
+  const roleInfo = ROLES.find(r => r.name === role);
+  if (!roleInfo) return null;
+  const exp = Date.now() + SESSION_TTL_MS;
+  // Полный доступ есть у сессии Основателя (открывается мастер-паролем) и у заранее
+  // созданного аккаунта создателя Samuel_Sung (роль «След. ЦА»).
+  if (raw.founder === true && nick === 'Founder' && role === 'Куратор ГОС') {
+    return { nick: 'Founder', role, founder: true, exp };
+  }
+  if (!NICK_PATTERN.test(nick)) return null;
+  // Сессия должна соответствовать одобренной заявке с тем же ником, ролью и корректным хэшем пароля
+  const reqs = DB.get('accessRequests', []);
+  if (!Array.isArray(reqs)) return null;
+  const approved = reqs.find(r =>
+    r && typeof r === 'object' && typeof r.nick === 'string' &&
+    r.nick.toLowerCase() === nick.toLowerCase() && r.status === 'approved' && r.role === role &&
+    isHexString(r.passwordSalt, 32) && isHexString(r.passwordHash, 64)
+  );
+  if (!approved) return null;
+  // Привилегированные роли запрещены для обычных аккаунтов; исключение — только seed-аккаунт создателя
+  if (roleInfo.full && !isSeedFullAccount(approved.nick, approved.role)) return null;
+  return { nick: approved.nick, role: approved.role, exp };
+}
+
+function toast(msg, type = 'info') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  $('#toastRoot').appendChild(el);
+  setTimeout(() => { el.classList.add('leaving'); setTimeout(() => el.remove(), 320); }, 3200);
+}
+
+function openModal(html, extraClass) {
+  const root = $('#modalRoot');
+  root.innerHTML = '<div class="modal glass' + (extraClass ? ' ' + extraClass : '') + '">' + html + '</div>';
+  root.classList.remove('hidden');
+  root.onclick = e => { if (e.target === root) closeModal(); };
+}
+function closeModal() { $('#modalRoot').classList.add('hidden'); $('#modalRoot').innerHTML = ''; }
+
+function icon(paths) {
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + paths + '</svg>';
+}
+
+/* ============================  ДОСТУП  ============================ */
+const roleOf = nick => nick; // роль хранится в объекте пользователя
+function hasAccess(section) { return state.user && SECTION_ACCESS[section].roles.includes(state.user.role); }
+function canEditAll() { return state.user && FULL_ACCESS.includes(state.user.role); }
+function hasFullAccess() { return Boolean(state.user && FULL_ACCESS.includes(state.user.role)); }
+function canEditSection(sec) { return hasAccess(sec) && SECTION_ACCESS[sec].edit && canEditAll(); }
+// Редактирование справочников доступно только полному доступу (Следящие, Основатель, seed-аккаунт создателя).
+// Остальные роли, включая Губернатора и Вице-губернатора, работают в режиме просмотра и копирования.
+function canEditLists() {
+  return hasFullAccess();
+}
+
+/* ============================  ЗАЩИТА ОТ ПЕРЕБОРА ПАРОЛЕЙ  ============================ */
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_LOCK_MS = 5 * 60 * 1000;
+const LOGIN_GUARD_PREFIX = 'gosPortal_loginGuard_';
+const FOUNDER_GUARD_ID = 'founder';
+// Счётчики попыток и время блокировки хранятся в памяти, localStorage и sessionStorage
+const loginGuards = new Map();
+
+function loginGuardKey(id) { return LOGIN_GUARD_PREFIX + id; }
+function loginGuardId(nick) { return 'user_' + String(nick || '').trim().toLowerCase(); }
+
+function persistLoginGuard(id, data) {
+  loginGuards.set(id, data);
+  const raw = JSON.stringify(data);
+  try { localStorage.setItem(loginGuardKey(id), raw); } catch {}
+  try { sessionStorage.setItem(loginGuardKey(id), raw); } catch {}
+}
+
+function clearLoginGuard(id) {
+  loginGuards.set(id, { attempts: 0, lockUntil: 0 });
+  try { localStorage.removeItem(loginGuardKey(id)); } catch {}
+  try { sessionStorage.removeItem(loginGuardKey(id)); } catch {}
+}
+
+function loadLoginGuard(id) {
+  let attempts = 0;
+  let lockUntil = 0;
+  for (const storage of [localStorage, sessionStorage]) {
+    try {
+      const raw = storage.getItem(loginGuardKey(id));
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      attempts = Math.max(attempts, Math.max(0, Math.floor(Number(parsed?.attempts) || 0)));
+      lockUntil = Math.max(lockUntil, Math.max(0, Number(parsed?.lockUntil) || 0));
+    } catch {}
+  }
+  const mem = loginGuards.get(id);
+  if (mem) {
+    attempts = Math.max(attempts, mem.attempts || 0);
+    lockUntil = Math.max(lockUntil, mem.lockUntil || 0);
+  }
+  // Срок блокировки истёк — сбрасываем счётчик
+  if (lockUntil && lockUntil <= Date.now()) {
+    clearLoginGuard(id);
+    return { attempts: 0, lockUntil: 0 };
+  }
+  const data = { attempts, lockUntil };
+  loginGuards.set(id, data);
+  return data;
+}
+
+function getLoginLockRemaining(id) {
+  const guard = loadLoginGuard(id);
+  return Math.max(0, guard.lockUntil - Date.now());
+}
+
+function recordSecurityIncident(nick, role, action) {
+  const logs = DB.get('logs', []);
+  logs.unshift({ id: nextId('logs'), time: Date.now(), nick, role, action });
+  if (logs.length > 1000) logs.length = 1000;
+  DB.set('logs', logs);
+}
+
+function registerLoginFailure(id, displayNick, role = 'Авторизация') {
+  const now = Date.now();
+  const guard = loadLoginGuard(id);
+  if (guard.lockUntil > now) return guard;
+  const attempts = guard.attempts + 1;
+  if (attempts >= LOGIN_MAX_ATTEMPTS) {
+    const locked = { attempts, lockUntil: now + LOGIN_LOCK_MS };
+    persistLoginGuard(id, locked);
+    recordSecurityIncident(displayNick, role,
+      'Блокировка входа на ' + Math.round(LOGIN_LOCK_MS / 60000) + ' мин. после ' + LOGIN_MAX_ATTEMPTS +
+      ' неудачных попыток подряд (' + displayNick + ')');
+    return locked;
+  }
+  const next = { attempts, lockUntil: 0 };
+  persistLoginGuard(id, next);
+  return next;
+}
+
+function formatLockTime(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+}
+
+function refreshLoginLocks() {
+  const auth = $('#authScreen');
+  if (!auth || auth.classList.contains('hidden')) return;
+
+  const nickInput = $('#loginNick');
+  const nick = nickInput ? nickInput.value.trim() : '';
+  const guardId = NICK_PATTERN.test(nick) ? loginGuardId(nick) : null;
+  const remaining = guardId ? getLoginLockRemaining(guardId) : 0;
+  const loginBtn = $('#loginForm button[type="submit"]');
+  const loginMsg = $('#loginLockMsg');
+  if (loginBtn) loginBtn.disabled = remaining > 0;
+  if (loginMsg) {
+    if (remaining > 0) {
+      loginMsg.textContent = 'Вход для ' + nick + ' заблокирован. Попробуйте через ' + formatLockTime(remaining);
+      loginMsg.classList.remove('hidden');
+    } else {
+      loginMsg.textContent = '';
+      loginMsg.classList.add('hidden');
+    }
+  }
+
+  const founderRemaining = getLoginLockRemaining(FOUNDER_GUARD_ID);
+  const founderBtn = $('#founderBtn');
+  const founderMsg = $('#founderLockMsg');
+  if (founderBtn) founderBtn.disabled = founderRemaining > 0;
+  if (founderMsg) {
+    if (founderRemaining > 0) {
+      founderMsg.textContent = 'Вход для Основателя заблокирован. Попробуйте через ' + formatLockTime(founderRemaining);
+      founderMsg.classList.remove('hidden');
+    } else {
+      founderMsg.textContent = '';
+      founderMsg.classList.add('hidden');
+    }
+  }
+}
+
+function failUserLogin(guardId, nick, message) {
+  const guard = registerLoginFailure(guardId, nick, 'Авторизация');
+  refreshLoginLocks();
+  if (guard.lockUntil > Date.now()) {
+    toast('Слишком много неудачных попыток. Вход заблокирован на 5 минут', 'err');
+    return;
+  }
+  toast(message + ' Осталось попыток: ' + (LOGIN_MAX_ATTEMPTS - guard.attempts), 'err');
+}
+
+/* ============================  АВТОРИЗАЦИЯ  ============================ */
+function openFounderModal() {
+  const lockRemaining = getLoginLockRemaining(FOUNDER_GUARD_ID);
+  if (lockRemaining > 0) {
+    refreshLoginLocks();
+    return toast('Вход для Основателя заблокирован. Попробуйте через ' + formatLockTime(lockRemaining), 'err');
+  }
+  openModal(
+    '<h3>Вход для Основателя</h3>' +
+    '<p class="modal-sub">Введите мастер-пароль создателя портала. После 5 неудачных попыток вход блокируется на 5 минут.</p>' +
+    '<form id="founderForm" autocomplete="off">' +
+    '<input type="password" id="founderPassword" maxlength="100" placeholder="Мастер-пароль" autocomplete="current-password" required>' +
+    '<div id="founderModalErr" style="font-size:12.5px;color:#ff8fa3;min-height:18px;margin-top:4px"></div>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+    '<button type="submit" class="btn btn-primary" id="founderSubmit">Войти</button></div></form>'
+  );
+  $('#cancelM').addEventListener('click', closeModal);
+  $('#founderForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const password = $('#founderPassword').value;
+    const btn = $('#founderSubmit');
+    const err = $('#founderModalErr');
+    const remaining = getLoginLockRemaining(FOUNDER_GUARD_ID);
+    if (remaining > 0) {
+      closeModal(); refreshLoginLocks();
+      return toast('Вход для Основателя заблокирован. Попробуйте через ' + formatLockTime(remaining), 'err');
+    }
+    if (!password || password.length > 100) {
+      err.textContent = 'Введите мастер-пароль (до 100 символов).';
+      return;
+    }
+    btn.disabled = true; btn.textContent = 'Проверка...';
+    let ok = false;
+    try {
+      const hash = await textHash(password, FOUNDER_AUTH.salt);
+      ok = hash === FOUNDER_AUTH.hash;
+    } catch {
+      btn.disabled = false; btn.textContent = 'Войти';
+      err.textContent = 'Не удалось проверить пароль. Откройте сайт по HTTPS и обновите страницу.';
+      return;
+    }
+    if (ok) {
+      clearLoginGuard(FOUNDER_GUARD_ID);
+      closeModal();
+      enterApp({ nick: 'Founder', role: 'Куратор ГОС', founder: true });
+      return toast('Вход Основателя выполнен: полный доступ', 'ok');
+    }
+    const guard = registerLoginFailure(FOUNDER_GUARD_ID, 'Founder', 'Основатель');
+    refreshLoginLocks();
+    if (guard.lockUntil > Date.now()) {
+      closeModal();
+      return toast('Вход для Основателя заблокирован на 5 минут', 'err');
+    }
+    btn.disabled = false; btn.textContent = 'Войти';
+    err.textContent = 'Неверный мастер-пароль. Осталось попыток: ' + (LOGIN_MAX_ATTEMPTS - guard.attempts);
+    $('#founderPassword').value = '';
+    $('#founderPassword').focus();
+  });
+  setTimeout(() => $('#founderPassword')?.focus(), 0);
+}
+
+function initAuthScreen() {
+  const sel = $('#applyRole');
+  const groups = {};
+  ROLES.filter(r => !r.full).forEach(r => { (groups[r.group] = groups[r.group] || []).push(r.name); });
+  for (const g of Object.keys(groups)) {
+    const og = document.createElement('optgroup');
+    og.label = g;
+    groups[g].forEach(name => {
+      const o = document.createElement('option');
+      o.value = name; o.textContent = name;
+      og.appendChild(o);
+    });
+    sel.appendChild(og);
+  }
+
+  $('#applyForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const nick = clip($('#applyNick').value.trim(), 32);
+    const password = $('#applyPassword').value;
+    const role = $('#applyRole').value;
+    if (!NICK_PATTERN.test(nick)) return toast('Ник должен быть в формате Nick_Name, например Ivan_Petrov', 'err');
+    if (password.length < PASSWORD_MIN_LENGTH || password.length > 100) return toast('Пароль должен содержать от ' + PASSWORD_MIN_LENGTH + ' до 100 символов', 'err');
+    if (!ROLES.some(r => !r.full && r.name === role)) return toast('Выберите должность из списка', 'err');
+    const reqs = DB.get('accessRequests', []);
+    if (reqs.length >= 500) return toast('Достигнут лимит заявок (500)', 'err');
+    if (reqs.some(r => r && typeof r.nick === 'string' && r.nick.toLowerCase() === nick.toLowerCase() && r.status !== 'rejected'))
+      return toast('Заявка с этим ником уже существует', 'err');
+    if (!checkCooldown('access')) return;
+    const passwordSalt = makeSalt();
+    let passwordHash;
+    try { passwordHash = await textHash(password, passwordSalt); }
+    catch { return toast('Не удалось создать защищённый пароль. Откройте сайт по HTTPS и обновите страницу.', 'err'); }
+    reqs.push({ id: nextId('access'), nick, role, passwordSalt, passwordHash, status: 'pending', time: Date.now() });
+    DB.set('accessRequests', reqs);
+    sessionStorage.setItem('gosPortal_pending', JSON.stringify({ nick, role }));
+    showPending({ nick, role });
+  });
+
+  $('#loginForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const nick = clip($('#loginNick').value.trim(), 32);
+    const password = $('#loginPassword').value;
+    if (!NICK_PATTERN.test(nick)) return toast('Проверьте формат ника Nick_Name', 'err');
+    const guardId = loginGuardId(nick);
+    const lockRemaining = getLoginLockRemaining(guardId);
+    if (lockRemaining > 0) {
+      refreshLoginLocks();
+      return toast('Вход заблокирован. Попробуйте через ' + formatLockTime(lockRemaining), 'err');
+    }
+    if (password.length < PASSWORD_MIN_LENGTH) {
+      return failUserLogin(guardId, nick, 'Пароль должен содержать минимум ' + PASSWORD_MIN_LENGTH + ' символов.');
+    }
+    if (password.length > 100) {
+      return failUserLogin(guardId, nick, 'Неверный ник или пароль.');
+    }
+    const reqs = DB.get('accessRequests', []).filter(r => r && typeof r === 'object' && typeof r.nick === 'string');
+    const approved = reqs.find(r => r.nick.toLowerCase() === nick.toLowerCase() && r.status === 'approved');
+    if (approved && isHexString(approved.passwordSalt, 32) && isHexString(approved.passwordHash, 64)) {
+      let passwordHash;
+      try { passwordHash = await textHash(password, approved.passwordSalt); }
+      catch { return toast('Не удалось проверить пароль. Откройте сайт по HTTPS и обновите страницу.', 'err'); }
+      if (passwordHash === approved.passwordHash.toLowerCase()) {
+        clearLoginGuard(guardId);
+        return enterApp({ nick: approved.nick, role: approved.role });
+      }
+      return failUserLogin(guardId, nick, 'Неверный ник или пароль.');
+    }
+    const pending = reqs.find(r => r.nick.toLowerCase() === nick.toLowerCase() && r.status === 'pending');
+    if (pending && isHexString(pending.passwordSalt, 32) && isHexString(pending.passwordHash, 64)) {
+      let passwordHash;
+      try { passwordHash = await textHash(password, pending.passwordSalt); }
+      catch { return toast('Не удалось проверить пароль. Откройте сайт по HTTPS и обновите страницу.', 'err'); }
+      if (passwordHash === pending.passwordHash.toLowerCase()) {
+        clearLoginGuard(guardId);
+        return showPending({ nick: pending.nick, role: pending.role });
+      }
+      return failUserLogin(guardId, nick, 'Неверный ник или пароль.');
+    }
+    if (pending) return failUserLogin(guardId, nick, 'Неверный ник или пароль.');
+    failUserLogin(guardId, nick, 'Неверный ник или пароль. Подайте заявку, если у вас ещё нет доступа.');
+  });
+
+  $('#founderBtn').addEventListener('click', openFounderModal);
+  document.addEventListener('keydown', e => {
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      const auth = $('#authScreen');
+      if (auth && !auth.classList.contains('hidden')) {
+        $('#founderBtn').hidden = false;
+        $('#founderBtn').classList.remove('hidden');
+        refreshLoginLocks();
+      }
+    }
+  });
+  $('#loginNick').addEventListener('input', refreshLoginLocks);
+  setInterval(refreshLoginLocks, 500);
+  $('#pendingBackBtn').addEventListener('click', () => {
+    sessionStorage.removeItem('gosPortal_pending');
+    showScreen('authScreen');
+  });
+
+  $('#helpModBtn').addEventListener('click', openHelpModal);
+  $('#helpModBtn2').addEventListener('click', openHelpModal);
+
+  // Восстановление сессии: принимаем только корректный объект пользователя
+  const saved = localStorage.getItem('gosPortal_session');
+  if (saved) {
+    try {
+      const user = normalizeUser(JSON.parse(saved));
+      if (user) { enterApp(user); return; }
+    } catch {}
+    localStorage.removeItem('gosPortal_session');
+  }
+  const pending = sessionStorage.getItem('gosPortal_pending');
+  if (pending) { try { showPending(JSON.parse(pending)); return; } catch {} }
+  showScreen('authScreen');
+  refreshLoginLocks();
+}
+
+function showScreen(id) {
+  ['authScreen', 'pendingScreen', 'appScreen'].forEach(s => {
+    $('#' + s).classList.toggle('hidden', s !== id);
+  });
+}
+
+function showPending(info) {
+  showScreen('pendingScreen');
+  $('#pendingInfo').innerHTML =
+    '<b>Ник:</b> ' + esc(info.nick) + '<br><b>Должность:</b> ' + esc(info.role);
+}
+
+function enterApp(rawUser) {
+  const user = normalizeUser(rawUser);
+  if (!user) {
+    localStorage.removeItem('gosPortal_session');
+    showScreen('authScreen');
+    refreshLoginLocks();
+    return false;
+  }
+  state.user = user;
+  localStorage.setItem('gosPortal_session', JSON.stringify(user));
+  showScreen('appScreen');
+  $('#userNick').textContent = user.nick;
+  $('#userRole').textContent = user.role;
+  buildNav();
+  navigate('dashboard');
+  return true;
+}
+
+function logout() {
+  localStorage.removeItem('gosPortal_session');
+  state.user = null;
+  state.currentSection = 'dashboard';
+  state.currentTicket = null;
+  closeModal();
+  $('#founderBtn').hidden = true;
+  $('#founderBtn').classList.add('hidden');
+  $('#loginPassword').value = '';
+  showScreen('authScreen');
+  refreshLoginLocks();
+}
+
+/* ---------- Помощь модерации ---------- */
+function openHelpModal() {
+  openModal(
+    '<h3>Помощь модерации</h3>' +
+    '<p class="modal-sub">Опишите проблему — обращение попадёт в панель модерации к следящим. Либо свяжитесь с нами напрямую:</p>' +
+    '<div style="font-size:13px;line-height:1.9;margin-bottom:14px;color:#d8cfe4">' +
+    'VK модерации: <b>vk.com/gos_portal_help</b><br>Discord: <b>gos_help#0001</b></div>' +
+    '<form id="helpForm">' +
+    '<input type="text" id="helpNick" placeholder="Ваш игровой Nick_Name" maxlength="32" required>' +
+    '<textarea id="helpText" placeholder="Опишите проблему..." maxlength="1000" required></textarea>' +
+    '<div class="modal-actions"><button type="submit" class="btn btn-primary">Отправить</button></div></form>'
+  );
+  $('#helpForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const help = DB.get('helpRequests', []);
+    const nick = clip($('#helpNick').value.trim(), 32);
+    const message = clip($('#helpText').value.trim(), 1000);
+    if (!NICK_PATTERN.test(nick)) return toast('Проверьте формат ника Nick_Name', 'err');
+    if (!message) return toast('Опишите проблему', 'err');
+    if (help.length >= 500) return toast('Достигнут лимит обращений (500)', 'err');
+    if (!checkCooldown('help')) return;
+    help.push({ id: nextId('help'), nick, message, status: 'open', time: Date.now(), reply: '' });
+    DB.set('helpRequests', help);
+    closeModal();
+    toast('Обращение отправлено модераторам', 'ok');
+  });
+}
+
+/* ============================  НАВИГАЦИЯ  ============================ */
+function buildNav() {
+  const nav = $('#sideNav');
+  nav.innerHTML = '';
+  const items = [{ key: 'dashboard', title: 'Главная' }].concat(
+    Object.keys(SECTION_ACCESS).filter(k => hasAccess(k)).map(k => ({ key: k, title: SECTION_ACCESS[k].title }))
+  );
+  items.forEach(it => {
+    const div = document.createElement('div');
+    div.className = 'nav-item';
+    div.dataset.key = it.key;
+    div.innerHTML = icon(NAV_ICONS[it.key] || NAV_ICONS.dashboard) + '<span>' + esc(it.title) + '</span>';
+    div.addEventListener('click', () => { navigate(it.key); $('#sidebar').classList.remove('open'); $('#burger').classList.remove('open'); });
+    nav.appendChild(div);
+  });
+  updateNavBadges();
+}
+
+function updateNavBadges() {
+  if (!state.user) return;
+  const reqList = DB.get('accessRequests', []);
+  const helpList = DB.get('helpRequests', []);
+  const pendingCount = (Array.isArray(reqList) ? reqList : []).filter(r => r && r.status === 'pending').length;
+  const helpCount = (Array.isArray(helpList) ? helpList : []).filter(h => h && h.status === 'open').length;
+  document.querySelectorAll('.nav-item').forEach(el => {
+    el.querySelector('.nav-badge')?.remove();
+    let count = 0;
+    if (el.dataset.key === 'accessReq' && hasAccess('accessReq')) count = pendingCount;
+    if (el.dataset.key === 'helpDesk' && hasAccess('helpDesk')) count = helpCount;
+    if (count > 0) el.insertAdjacentHTML('beforeend', '<span class="nav-badge">' + count + '</span>');
+  });
+}
+
+function navigate(section) {
+  if (section !== 'dashboard' && !hasAccess(section)) return toast('Нет доступа к разделу', 'err');
+  state.currentSection = section;
+  document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.key === section));
+  const content = $('#mainContent');
+  if (section === 'dashboard') return renderDashboard(content);
+  const renderers = {
+    lawsuits: renderLawsuits, checks: renderChecks, orgQuestions: renderOrgQuestions, judges: renderStaff,
+    insp: renderStaff, admins: renderStaff, chat: renderChat,
+    accessReq: renderAccessRequests, helpDesk: renderHelpDesk, logs: renderLogs
+  };
+  (renderers[section] || renderDashboard)(content, section);
+}
+
+/* ============================  ГЛАВНАЯ  ============================ */
+function renderDashboard(root) {
+  const reqs = DB.get('accessRequests', []);
+  const pend = (Array.isArray(reqs) ? reqs : []).filter(r => r && r.status === 'pending').length;
+  const editable = canEditAll();
+  const announce = DB.get('announcements', '');
+  const dbModeBadge = '<div style="margin-top:8px"><span class="badge ' + (DB_CONFIG.firebase.enabled ? 'ok' : 'warn') + '" title="Текущий режим хранения данных портала">' +
+    (DB_CONFIG.firebase.enabled ? 'Режим: Firebase (облачная БД)' : 'Режим: Локальное хранилище (Firebase отключен)') +
+    '</span></div>';
+  root.innerHTML =
+    '<div class="page-head"><h2>Добро пожаловать, ' + esc(state.user.nick) + '</h2>' +
+    '<p>Должность: <b style="color:var(--violet-2)">' + esc(state.user.role) + '</b></p>' + dbModeBadge + '</div>' +
+    '<div class="stat-grid">' +
+      '<div class="stat-card glass"><div class="stat-num">' + DB.get('judges', []).length + '</div><div class="stat-label">Судей в списке</div></div>' +
+      '<div class="stat-card glass"><div class="stat-num">' + DB.get('insp', []).length + '</div><div class="stat-label">Сотрудников Insp</div></div>' +
+      '<div class="stat-card glass"><div class="stat-num">' + pend + '</div><div class="stat-label">Активных заявок на доступ</div></div>' +
+      '<div class="stat-card glass"><div class="stat-num">' + DB.get('lawsuits', []).length + '</div><div class="stat-label">Статей в справочнике по искам</div></div>' +
+    '</div>' +
+    (editable ?
+      '<div class="panel glass"><h3 style="margin-bottom:8px">Резервное копирование</h3>' +
+      '<p class="muted" style="font-size:13.5px;line-height:1.7">Скачайте JSON со всеми шаблонами, графиками, списками и заявками или загрузите ранее сохранённый файл. Импорт заменит текущие данные этих разделов.</p>' +
+      '<div class="backup-actions">' +
+        '<button class="btn btn-primary btn-sm" id="exportData" type="button">Экспорт данных (JSON)</button>' +
+        '<button class="btn btn-outline btn-sm" id="importData" type="button">Импорт данных</button>' +
+        '<input type="file" id="importFile" accept="application/json,.json" hidden>' +
+      '</div></div>' : '') +
+    '<div class="panel glass"><div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">' +
+    '<h3>Объявления следящих</h3>' +
+    (editable ? '<button class="btn btn-primary btn-sm" id="editAnnounce">Редактировать</button>' : '') + '</div>' +
+    '<p style="font-size:13.5px;line-height:1.7;white-space:pre-wrap">' + esc(announce) + '</p></div>' +
+    '<div class="panel glass"><h3 style="margin-bottom:10px">Правила портала</h3>' +
+    '<p class="muted" style="font-size:13.5px;line-height:1.7">Выберите раздел в меню слева. Следящие и высшая администрация могут добавлять, редактировать и удалять любые записи. Руководство и отдел Insp работают с графиком проверок, вопросами к проверкам организаций и списками. Судьи и сотрудники Insp могут просматривать списки и писать в «Связь со следящими».</p></div>';
+
+  $('#exportData')?.addEventListener('click', exportBackup);
+  $('#importData')?.addEventListener('click', () => $('#importFile').click());
+  $('#importFile')?.addEventListener('change', e => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) importBackup(file);
+  });
+
+  $('#editAnnounce')?.addEventListener('click', () => {
+    openModal(
+      '<h3>Редактировать объявления</h3>' +
+      '<form id="annForm"><textarea id="annText" maxlength="1000" style="min-height:160px" required>' + esc(DB.get('announcements', '')) + '</textarea>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+      '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>'
+    );
+    $('#cancelM').addEventListener('click', closeModal);
+    $('#annForm').addEventListener('submit', e => {
+      if (!hasFullAccess()) return;
+      e.preventDefault();
+      DB.set('announcements', clip($('#annText').value.trim(), 1000));
+      closeModal(); toast('Объявления сохранены', 'ok');
+      renderDashboard($('#mainContent'));
+    });
+  });
+}
+
+const BACKUP_KEYS = ['lawsuits', 'checks', 'orgQuestions', 'judges', 'insp', 'admins', 'accessRequests'];
+const BACKUP_DATA_KEYS = [...BACKUP_KEYS, 'nextIds'];
+const BACKUP_ENVELOPE_KEYS = ['portal', 'version', 'exportedAt', 'data'];
+const BACKUP_NEXT_ID_KEYS = Object.keys(SEED.nextIds);
+const BACKUP_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const BACKUP_MAX_ITEMS = 500;
+const BACKUP_MAX_DEPTH = 4;
+
+function sanitizeAccessRequestForExport(req) {
+  if (!req || typeof req !== 'object' || Array.isArray(req)) return null;
+  // Белый список полей: хэши, соли и любые неизвестные поля в резервную копию не попадают
+  return { id: req.id, nick: req.nick, role: req.role, status: req.status, time: req.time };
+}
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function exceedsBackupDepth(value, depth = 1) {
+  if (depth > BACKUP_MAX_DEPTH) return true;
+  if (value === null || typeof value !== 'object') return false;
+  const children = Array.isArray(value) ? value : Object.values(value);
+  return children.some(child => child !== null && typeof child === 'object' && exceedsBackupDepth(child, depth + 1));
+}
+
+// Проверяем и нормализуем записи каждого раздела: только известные поля, корректные типы и лимиты.
+// Это защищает от «мусорного» импорта, подмены ролей и прототип-загрязнения.
+function sanitizeImportedSection(key, items) {
+  const bad = { ok: false, error: 'Некорректные данные в разделе «' + key + '».' };
+  const read = (obj, field, max, fallback = '') => {
+    const v = obj[field];
+    if (v === undefined || v === null) return { ok: true, value: fallback };
+    if (typeof v === 'number' && Number.isFinite(v)) return { ok: true, value: String(v).slice(0, max) };
+    if (typeof v !== 'string') return { ok: false };
+    return { ok: true, value: v.slice(0, max) };
+  };
+  const out = [];
+  const ids = new Set();
+  for (const raw of items) {
+    if (!isPlainObject(raw)) return bad;
+    const id = Number(raw.id);
+    if (!Number.isSafeInteger(id) || id < 0 || ids.has(id)) return bad;
+    ids.add(id);
+    let item;
+    if (key === 'lawsuits' || key === 'orgQuestions') {
+      const title = read(raw, 'title', 100);
+      const category = read(raw, 'category', 50);
+      const body = read(raw, 'body', 10000);
+      if (!title.ok || !category.ok || !body.ok || !title.value.trim() || !body.value) return bad;
+      const categories = key === 'lawsuits' ? LAWSUIT_CATEGORIES : ORG_QUESTION_CATEGORIES;
+      item = {
+        id,
+        title: title.value.trim(),
+        category: categories.includes(category.value) ? category.value : 'Прочее',
+        body: body.value
+      };
+    } else if (key === 'checks') {
+      const day = read(raw, 'day', 30);
+      const fraction = read(raw, 'fraction', 100);
+      const time = read(raw, 'time', 100);
+      const insp = read(raw, 'insp', 100);
+      const status = read(raw, 'status', 30);
+      if (!day.ok || !fraction.ok || !time.ok || !insp.ok || !status.ok) return bad;
+      if (!WEEK_DAYS.includes(day.value)) return bad;
+      item = {
+        id, day: day.value, fraction: fraction.value, time: time.value, insp: insp.value,
+        status: CHECK_STATUSES.includes(status.value) ? status.value : 'Запланирована'
+      };
+    } else if (key === 'judges' || key === 'insp' || key === 'admins') {
+      const nick = read(raw, 'nick', 32);
+      const role = read(raw, 'role', 50);
+      const vk = read(raw, 'vk', 100);
+      const discord = read(raw, 'discord', 100);
+      if (!nick.ok || !role.ok || !vk.ok || !discord.ok || !NICK_PATTERN.test(nick.value)) return bad;
+      if (!ROLES.some(r => r.name === role.value)) return bad;
+      const strikes = raw.strikes === undefined || raw.strikes === null ? 0 : Number(raw.strikes);
+      if (!Number.isFinite(strikes)) return bad;
+      item = {
+        id, nick: nick.value, role: role.value, vk: vk.value, discord: discord.value,
+        strikes: Math.min(3, Math.max(0, Math.floor(strikes)))
+      };
+    } else if (key === 'accessRequests') {
+      const nick = read(raw, 'nick', 32);
+      const role = read(raw, 'role', 50);
+      const status = read(raw, 'status', 20);
+      if (!nick.ok || !role.ok || !status.ok || !NICK_PATTERN.test(nick.value)) return bad;
+      // Привилегированные роли не могут приходить из заявки/бэкапа.
+      // Исключение — заранее созданный аккаунт создателя Samuel_Sung (роль «След. ЦА»).
+      const roleInfo = ROLES.find(r => r.name === role.value);
+      if (!roleInfo) return bad;
+      if (roleInfo.full && !isSeedFullAccount(nick.value, role.value)) return bad;
+      if (!['pending', 'approved', 'rejected'].includes(status.value)) return bad;
+      const time = raw.time === undefined ? Date.now() : Number(raw.time);
+      if (!Number.isFinite(time)) return bad;
+      item = { id, nick: nick.value, role: role.value, status: status.value, time: Math.max(0, Math.floor(time)) };
+      // Хэши и соли переносим, только если это корректные hex-строки (обычный экспорт их не содержит)
+      if (raw.passwordSalt !== undefined || raw.passwordHash !== undefined) {
+        if (!isHexString(raw.passwordSalt, 32) || !isHexString(raw.passwordHash, 64)) return bad;
+        item.passwordSalt = raw.passwordSalt.toLowerCase();
+        item.passwordHash = raw.passwordHash.toLowerCase();
+      }
+    } else {
+      return bad;
+    }
+    out.push(item);
+  }
+  return { ok: true, values: out };
+}
+
+function validateBackupPayload(parsed) {
+  if (!isPlainObject(parsed)) return { ok: false, error: 'Файл должен содержать JSON-объект портала.' };
+  if (exceedsBackupDepth(parsed)) {
+    return { ok: false, error: 'Структура файла слишком вложенная (максимум ' + BACKUP_MAX_DEPTH + ' уровня).' };
+  }
+  const topKeys = Object.keys(parsed);
+  let data = parsed;
+  const isEnvelope = topKeys.some(key => BACKUP_ENVELOPE_KEYS.includes(key));
+  if (isEnvelope) {
+    if (!topKeys.every(key => BACKUP_ENVELOPE_KEYS.includes(key))) {
+      return { ok: false, error: 'Файл содержит недопустимые ключи.' };
+    }
+    if (parsed.portal !== undefined && parsed.portal !== 'gos-portal') {
+      return { ok: false, error: 'Файл не является резервной копией портала.' };
+    }
+    if (parsed.version !== undefined && (typeof parsed.version !== 'number' || !Number.isFinite(parsed.version))) {
+      return { ok: false, error: 'Некорректные метаданные резервной копии.' };
+    }
+    if (parsed.exportedAt !== undefined && typeof parsed.exportedAt !== 'string') {
+      return { ok: false, error: 'Некорректные метаданные резервной копии.' };
+    }
+    if (!isPlainObject(parsed.data)) return { ok: false, error: 'В файле отсутствует объект data.' };
+    data = parsed.data;
+  }
+  if (!isPlainObject(data)) return { ok: false, error: 'Данные резервной копии должны быть объектом.' };
+  const dataKeys = Object.keys(data);
+  if (!dataKeys.every(key => BACKUP_DATA_KEYS.includes(key))) {
+    return { ok: false, error: 'Файл содержит недопустимые ключи портала.' };
+  }
+  const cleaned = {};
+  for (const key of BACKUP_KEYS) {
+    // Старые резервные копии могут не содержать новый раздел вопросов
+    if (key === 'orgQuestions' && data[key] === undefined) continue;
+    if (!Array.isArray(data[key])) return { ok: false, error: 'В файле нет шаблонов, графиков, списков и заявок.' };
+    if (data[key].length > BACKUP_MAX_ITEMS) {
+      return { ok: false, error: 'Массив «' + key + '» превышает лимит ' + BACKUP_MAX_ITEMS + ' элементов.' };
+    }
+    const section = sanitizeImportedSection(key, data[key]);
+    if (!section.ok) return section;
+    cleaned[key] = section.values;
+  }
+  if (data.nextIds !== undefined) {
+    if (!isPlainObject(data.nextIds)) return { ok: false, error: 'Некорректный блок nextIds.' };
+    const badNextIds = Object.keys(data.nextIds).some(key =>
+      !BACKUP_NEXT_ID_KEYS.includes(key) ||
+      typeof data.nextIds[key] !== 'number' ||
+      !Number.isFinite(data.nextIds[key]) ||
+      !Number.isSafeInteger(data.nextIds[key]) ||
+      data.nextIds[key] < 0 ||
+      data.nextIds[key] > 1_000_000_000
+    );
+    if (badNextIds) return { ok: false, error: 'Некорректный блок nextIds.' };
+    cleaned.nextIds = { ...data.nextIds };
+  }
+  if (!Object.keys(cleaned).length) return { ok: false, error: 'В файле нет данных портала.' };
+  return { ok: true, data: cleaned };
+}
+
+function exportBackup() {
+  const data = {};
+  BACKUP_KEYS.forEach(key => {
+    const value = DB.get(key, []);
+    if (key === 'accessRequests' && Array.isArray(value)) {
+      data[key] = value.map(sanitizeAccessRequestForExport).filter(Boolean);
+    } else {
+      data[key] = value;
+    }
+  });
+  data.nextIds = DB.get('nextIds', {});
+  const payload = {
+    portal: 'gos-portal',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    data
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const link = document.createElement('a');
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  link.href = URL.createObjectURL(blob);
+  link.download = 'gos-portal-backup-' + stamp + '.json';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(link.href);
+  toast('Файл резервной копии скачан', 'ok');
+}
+
+function importBackup(file) {
+  if (!hasFullAccess()) return;
+  if (!file) return;
+  if (file.size > BACKUP_MAX_FILE_BYTES) {
+    return toast('Файл слишком большой. Максимальный размер резервной копии — 2 МБ.', 'err');
+  }
+  const reader = new FileReader();
+  reader.onerror = () => toast('Не удалось прочитать файл. Нужен JSON-экспорт портала.', 'err');
+  reader.onload = () => {
+    if (!hasFullAccess()) return;
+    let parsed;
+    try { parsed = JSON.parse(String(reader.result || '')); }
+    catch { return toast('Не удалось прочитать файл. Нужен JSON-экспорт портала.', 'err'); }
+    const checked = validateBackupPayload(parsed);
+    if (!checked.ok) return toast(checked.error, 'err');
+    const data = checked.data;
+    if (!confirm('Текущие шаблоны, графики, списки и заявки будут заменены данными из файла. Продолжить?')) return;
+    BACKUP_KEYS.forEach(key => { if (data[key] !== undefined) DB.set(key, data[key]); });
+    // Гарантируем наличие аккаунта создателя (Samuel_Sung, «След. ЦА») даже в старых резервных копиях
+    ensureSeedAccounts();
+    if (data.nextIds && typeof data.nextIds === 'object') {
+      const current = DB.get('nextIds', {});
+      const merged = { ...current };
+      Object.entries(data.nextIds).forEach(([key, value]) => {
+        merged[key] = Math.max(Number(current[key]) || 0, Number(value) || 0);
+      });
+      DB.set('nextIds', merged);
+    }
+    logAction('Импортировал резервную копию данных');
+    toast('Данные импортированы', 'ok');
+    updateNavBadges();
+    renderDashboard($('#mainContent'));
+  };
+  reader.readAsText(file);
+}
+
+/* ============================  СПРАВОЧНИК ПО ИСКАМ  ============================ */
+const LAWSUIT_CATEGORIES = ['Окружной суд', 'Верховный суд', 'Прочее'];
+const LAWSUIT_FILTERS = ['Все', ...LAWSUIT_CATEGORIES];
+let lawsuitQuery = '';
+let lawsuitCategory = 'Все';
+const ICON_PENCIL = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg>';
+const ICON_TRASH = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>';
+
+function renderLawsuits(root, _section, keepFocus) {
+  const items = DB.get('lawsuits', []) || [];
+  const editable = canEditAll();
+  const q = lawsuitQuery.trim().toLowerCase();
+  const filtered = items.filter(l => {
+    if (lawsuitCategory !== 'Все' && (l.category || 'Прочее') !== lawsuitCategory) return false;
+    if (!q) return true;
+    return (l.title || '').toLowerCase().includes(q) || (l.body || '').toLowerCase().includes(q);
+  });
+  root.innerHTML =
+    '<div class="page-head" style="display:flex;flex-wrap:wrap;gap:10px"><div><h2>' + esc(SECTION_ACCESS.lawsuits.title) + '</h2>' +
+    '<p>Шаблоны судебных постановлений и ответов для форума. Нажмите на карточку, чтобы раскрыть полный текст.</p></div>' +
+    (editable ? '<div class="actions"><button class="btn btn-primary btn-sm" id="addLawsuit">+ Добавить шаблон</button></div>' : '') + '</div>' +
+    '<div class="ls-toolbar glass">' +
+      '<input type="search" id="lsSearch" maxlength="100" placeholder="Поиск по названию или тексту..." value="' + esc(lawsuitQuery) + '">' +
+      '<div class="filter-row">' + LAWSUIT_FILTERS.map(c =>
+        '<button type="button" class="filter-chip' + (c === lawsuitCategory ? ' active' : '') + '" data-cat="' + esc(c) + '">' + esc(c) + '</button>'
+      ).join('') + '</div>' +
+      '<div class="ls-count">Найдено: ' + filtered.length + ' из ' + items.length + '</div>' +
+    '</div>' +
+    (filtered.length ? filtered.map(l => {
+      const preview = String(l.body || '').split('\n').slice(0, 2).join('\n');
+      return '<div class="acc-item glass ls-card" data-id="' + esc(l.id) + '">' +
+        '<div class="ls-head">' +
+          '<div class="ls-head-info">' +
+            '<span class="badge violet">' + esc(l.category || 'Прочее') + '</span>' +
+            '<div class="ls-title">' + esc(l.title) + '</div>' +
+            '<div class="ls-preview">' + esc(preview) + '</div>' +
+          '</div>' +
+          '<div class="ls-tools">' +
+            '<button class="btn btn-outline btn-sm copy-ls">Скопировать текст</button>' +
+            (editable ? '<button class="btn btn-icon edit-ls" title="Редактировать">' + ICON_PENCIL + '</button>' +
+                       '<button class="btn btn-icon danger del-ls" title="Удалить">' + ICON_TRASH + '</button>' : '') +
+            '<svg class="acc-arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>' +
+          '</div>' +
+        '</div>' +
+        '<div class="acc-body"><div class="acc-content">' + esc(l.body || '') + '</div></div>' +
+      '</div>';
+    }).join('') : '<div class="panel glass empty-state">' + (items.length ? 'Ничего не найдено' : 'Шаблонов пока нет') + '</div>');
+
+  const search = $('#lsSearch');
+  search.addEventListener('input', () => {
+    const start = search.selectionStart;
+    lawsuitQuery = search.value;
+    renderLawsuits(root, null, start);
+  });
+  root.querySelectorAll('.filter-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      lawsuitCategory = btn.dataset.cat;
+      renderLawsuits(root);
+    });
+  });
+
+  $('#addLawsuit')?.addEventListener('click', () => lawsuitModal());
+  root.querySelectorAll('.ls-card').forEach(item => {
+    const id = item.dataset.id;
+    item.querySelector('.ls-head').addEventListener('click', e => {
+      if (e.target.closest('button')) return;
+      item.classList.toggle('open');
+    });
+    item.querySelector('.copy-ls')?.addEventListener('click', e => copyTemplate(item, id, e.currentTarget));
+    item.querySelector('.edit-ls')?.addEventListener('click', () => {
+      const l = (DB.get('lawsuits', []) || []).find(x => x.id == id);
+      lawsuitModal(l);
+    });
+    item.querySelector('.del-ls')?.addEventListener('click', () => {
+      if (!hasFullAccess()) return;
+      if (!confirm('Удалить шаблон?')) return;
+      DB.set('lawsuits', (DB.get('lawsuits', []) || []).filter(x => x.id != id));
+      toast('Шаблон удалён', 'ok'); renderLawsuits(root);
+    });
+  });
+  if (keepFocus != null && search) {
+    const again = $('#lsSearch');
+    again.focus();
+    const pos = Math.min(keepFocus, again.value.length);
+    again.setSelectionRange(pos, pos);
+  }
+}
+
+async function copyTemplate(item, id, btn, storeKey = 'lawsuits') {
+  const l = (DB.get(storeKey, []) || []).find(x => x.id == id);
+  const text = l ? (l.body || '') : '';
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { ok = document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  btn.textContent = ok ? 'Скопировано!' : 'Ошибка копирования';
+  btn.classList.add(ok ? 'copied' : 'copy-fail');
+  toast(ok ? 'Текст шаблона скопирован' : 'Не удалось скопировать', ok ? 'ok' : 'err');
+  setTimeout(() => {
+    btn.textContent = 'Скопировать текст';
+    btn.classList.remove('copied', 'copy-fail');
+  }, 2000);
+}
+
+function lawsuitModal(existing) {
+  if (!hasFullAccess()) return;
+  openModal(
+    '<h3>' + (existing ? 'Редактировать шаблон' : 'Новый шаблон') + '</h3>' +
+    '<p class="modal-sub">Вставляйте длинные тексты с форума — все отступы и переносы строк сохранятся.</p>' +
+    '<form id="lsForm">' +
+    '<input type="text" id="lsTitle" maxlength="100" placeholder="Название шаблона (например: Принятие иска)" value="' + esc(existing?.title || '') + '" required>' +
+    '<label style="font-size:12px;color:var(--muted)">Категория</label>' +
+    '<select id="lsCategory">' + LAWSUIT_CATEGORIES.map(c => '<option' + (c === (existing?.category || 'Прочее') ? ' selected' : '') + '>' + c + '</option>').join('') + '</select>' +
+    '<textarea id="lsBody" class="ls-textarea" rows="14" maxlength="10000" placeholder="Полный текст постановления или ответа..." required>' + esc(existing?.body || '') + '</textarea>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+    '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>',
+    'modal-wide'
+  );
+  $('#cancelM').addEventListener('click', closeModal);
+  $('#lsForm').addEventListener('submit', e => {
+    if (!hasFullAccess()) return;
+    e.preventDefault();
+    const list = DB.get('lawsuits', []);
+    const title = clip($('#lsTitle').value.trim(), 100);
+    const body = clip($('#lsBody').value, 10000);
+    const rawCategory = $('#lsCategory').value;
+    if (!title || !body.trim()) return toast('Заполните название и текст шаблона', 'err');
+    const data = {
+      title, body,
+      category: LAWSUIT_CATEGORIES.includes(rawCategory) ? rawCategory : 'Прочее'
+    };
+    if (existing) {
+      const target = list.find(x => x.id === existing.id);
+      if (target) Object.assign(target, data);
+    } else {
+      if (list.length >= 500) return toast('Достигнут лимит шаблонов (500)', 'err');
+      list.push({ id: nextId('lawsuits'), ...data });
+    }
+    DB.set('lawsuits', list);
+    closeModal(); toast('Шаблон сохранён', 'ok');
+    renderLawsuits($('#mainContent'));
+  });
+}
+
+/* ============================  ВОПРОСЫ К ПРОВЕРКАМ ОРГАНИЗАЦИЯМ  ============================ */
+const ORG_QUESTION_CATEGORIES = ['Полиция LS', 'Больница LS', 'Правительство', 'Прочее'];
+const ORG_QUESTION_FILTERS = ['Все', ...ORG_QUESTION_CATEGORIES];
+let orgQuestionQuery = '';
+let orgQuestionCategory = 'Все';
+
+function renderOrgQuestions(root, _section, keepFocus) {
+  const items = DB.get('orgQuestions', []) || [];
+  const editable = canEditAll();
+  const q = orgQuestionQuery.trim().toLowerCase();
+  const filtered = items.filter(item => {
+    if (orgQuestionCategory !== 'Все' && (item.category || 'Прочее') !== orgQuestionCategory) return false;
+    if (!q) return true;
+    return (item.title || '').toLowerCase().includes(q) || (item.body || '').toLowerCase().includes(q);
+  });
+  root.innerHTML =
+    '<div class="page-head" style="display:flex;flex-wrap:wrap;gap:10px"><div><h2>' + esc(SECTION_ACCESS.orgQuestions.title) + '</h2>' +
+    '<p>Вопросы для проверок организаций: полиции, больницы и правительства. Нажмите на карточку, чтобы раскрыть полный текст.</p></div>' +
+    (editable ? '<div class="actions"><button class="btn btn-primary btn-sm" id="addOrgQuestion">+ Добавить вопрос</button></div>' : '') + '</div>' +
+    '<div class="ls-toolbar glass">' +
+      '<input type="search" id="oqSearch" maxlength="100" placeholder="Поиск по вопросам..." value="' + esc(orgQuestionQuery) + '">' +
+      '<div class="filter-row">' + ORG_QUESTION_FILTERS.map(c =>
+        '<button type="button" class="filter-chip' + (c === orgQuestionCategory ? ' active' : '') + '" data-cat="' + esc(c) + '">' + esc(c) + '</button>'
+      ).join('') + '</div>' +
+      '<div class="ls-count">Найдено: ' + filtered.length + ' из ' + items.length + '</div>' +
+    '</div>' +
+    (filtered.length ? filtered.map(item => {
+      const preview = String(item.body || '').split('\n').slice(0, 2).join('\n');
+      return '<div class="acc-item glass ls-card" data-id="' + esc(item.id) + '">' +
+        '<div class="ls-head">' +
+          '<div class="ls-head-info">' +
+            '<span class="badge violet">' + esc(item.category || 'Прочее') + '</span>' +
+            '<div class="ls-title">' + esc(item.title) + '</div>' +
+            '<div class="ls-preview">' + esc(preview) + '</div>' +
+          '</div>' +
+          '<div class="ls-tools">' +
+            '<button class="btn btn-outline btn-sm copy-oq">Скопировать текст</button>' +
+            (editable ? '<button class="btn btn-icon edit-oq" title="Редактировать">' + ICON_PENCIL + '</button>' +
+                       '<button class="btn btn-icon danger del-oq" title="Удалить">' + ICON_TRASH + '</button>' : '') +
+            '<svg class="acc-arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>' +
+          '</div>' +
+        '</div>' +
+        '<div class="acc-body"><div class="acc-content">' + esc(item.body || '') + '</div></div>' +
+      '</div>';
+    }).join('') : '<div class="panel glass empty-state">' + (items.length ? 'Ничего не найдено' : 'Вопросов пока нет') + '</div>');
+
+  const search = $('#oqSearch');
+  search.addEventListener('input', () => {
+    const start = search.selectionStart;
+    orgQuestionQuery = search.value;
+    renderOrgQuestions(root, null, start);
+  });
+  root.querySelectorAll('.filter-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      orgQuestionCategory = btn.dataset.cat;
+      renderOrgQuestions(root);
+    });
+  });
+
+  $('#addOrgQuestion')?.addEventListener('click', () => orgQuestionModal());
+  root.querySelectorAll('.ls-card').forEach(card => {
+    const id = card.dataset.id;
+    card.querySelector('.ls-head').addEventListener('click', e => {
+      if (e.target.closest('button')) return;
+      card.classList.toggle('open');
+    });
+    card.querySelector('.copy-oq')?.addEventListener('click', e => copyTemplate(card, id, e.currentTarget, 'orgQuestions'));
+    card.querySelector('.edit-oq')?.addEventListener('click', () => {
+      const item = (DB.get('orgQuestions', []) || []).find(x => x.id == id);
+      orgQuestionModal(item);
+    });
+    card.querySelector('.del-oq')?.addEventListener('click', () => {
+      if (!hasFullAccess()) return;
+      if (!confirm('Удалить вопрос?')) return;
+      DB.set('orgQuestions', (DB.get('orgQuestions', []) || []).filter(x => x.id != id));
+      toast('Вопрос удалён', 'ok'); renderOrgQuestions(root);
+    });
+  });
+  if (keepFocus != null && search) {
+    const again = $('#oqSearch');
+    again.focus();
+    const pos = Math.min(keepFocus, again.value.length);
+    again.setSelectionRange(pos, pos);
+  }
+}
+
+function orgQuestionModal(existing) {
+  if (!hasFullAccess()) return;
+  openModal(
+    '<h3>' + (existing ? 'Редактировать вопрос' : 'Новый вопрос') + '</h3>' +
+    '<p class="modal-sub">Вопросы и памятки для проверок организаций — все отступы и переносы строк сохранятся.</p>' +
+    '<form id="oqForm">' +
+    '<input type="text" id="oqTitle" maxlength="100" placeholder="Название вопроса (например: Проверка Полиции LS)" value="' + esc(existing?.title || '') + '" required>' +
+    '<label style="font-size:12px;color:var(--muted)">Категория</label>' +
+    '<select id="oqCategory">' + ORG_QUESTION_CATEGORIES.map(c => '<option' + (c === (existing?.category || 'Прочее') ? ' selected' : '') + '>' + c + '</option>').join('') + '</select>' +
+    '<textarea id="oqBody" class="ls-textarea" rows="14" maxlength="10000" placeholder="Список вопросов и пояснений..." required>' + esc(existing?.body || '') + '</textarea>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+    '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>',
+    'modal-wide'
+  );
+  $('#cancelM').addEventListener('click', closeModal);
+  $('#oqForm').addEventListener('submit', e => {
+    if (!hasFullAccess()) return;
+    e.preventDefault();
+    const list = DB.get('orgQuestions', []);
+    const title = clip($('#oqTitle').value.trim(), 100);
+    const body = clip($('#oqBody').value, 10000);
+    const rawCategory = $('#oqCategory').value;
+    if (!title || !body.trim()) return toast('Заполните название и текст вопроса', 'err');
+    const data = {
+      title, body,
+      category: ORG_QUESTION_CATEGORIES.includes(rawCategory) ? rawCategory : 'Прочее'
+    };
+    if (existing) {
+      const target = list.find(x => x.id === existing.id);
+      if (target) Object.assign(target, data);
+    } else {
+      if (list.length >= 500) return toast('Достигнут лимит вопросов (500)', 'err');
+      list.push({ id: nextId('orgQuestions'), ...data });
+    }
+    DB.set('orgQuestions', list);
+    closeModal(); toast('Вопрос сохранён', 'ok');
+    renderOrgQuestions($('#mainContent'));
+  });
+}
+
+/* ============================  ГРАФИК ПРОВЕРОК  ============================ */
+const CHECK_COLS = ['day', 'fraction', 'time', 'insp', 'status'];
+
+function renderChecks(root) {
+  const rows = DB.get('checks', []) || [];
+  const editable = canEditLists();
+  root.innerHTML =
+    '<div class="page-head" style="display:flex;flex-wrap:wrap;gap:10px"><div><h2>' + esc(SECTION_ACCESS.checks.title) + '</h2>' +
+    '<p>' + (editable ? 'Кликните по ячейке, чтобы изменить значение. Изменения сохраняются автоматически.' : 'Просмотр графика проверок.') + '</p></div>' +
+    (editable ? '<div class="actions"><button class="btn btn-primary btn-sm" id="addCheck">+ Добавить запись</button></div>' : '') + '</div>' +
+    '<div class="table-wrap"><table><thead><tr>' +
+    ['День недели', 'Фракция', 'Время', 'Ответственный от Insp', 'Статус проверки'].map(h => '<th>' + h + '</th>').join('') +
+    (editable ? '<th></th>' : '') + '</tr></thead><tbody id="checksBody">' +
+    (rows.length ? rows.map(r =>
+      '<tr data-id="' + esc(r.id) + '">' +
+      CHECK_COLS.map(col => {
+        if (col === 'status' && editable)
+          return '<td><select class="cell-status">' + CHECK_STATUSES.map(s => '<option' + (s === r.status ? ' selected' : '') + '>' + s + '</option>').join('') + '</select></td>';
+        if (col === 'day' && editable)
+          return '<td><select class="cell-day">' + WEEK_DAYS.map(d => '<option' + (d === r.day ? ' selected' : '') + '>' + d + '</option>').join('') + '</select></td>';
+        return '<td ' + (editable ? 'contenteditable="true"' : '') + '>' + esc(r[col]) + '</td>';
+      }).join('') +
+      (editable ? '<td style="white-space:nowrap"><button class="btn btn-icon edit-check" title="Редактировать"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></button> <button class="btn btn-icon danger del-check" title="Удалить"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg></button></td>' : '') + '</tr>'
+    ).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:30px">График пуст</td></tr>') +
+    '</tbody></table></div>';
+
+  if (!editable) return;
+  $('#addCheck').addEventListener('click', () => checkModal(null));
+  root.querySelectorAll('tr[data-id]').forEach(tr => {
+    const id = Number(tr.dataset.id);
+    tr.querySelectorAll('td[contenteditable]').forEach(td => {
+      td.addEventListener('paste', e => {
+        e.preventDefault();
+        const pasted = e.clipboardData.getData('text/plain').slice(0, 100);
+        document.execCommand('insertText', false, pasted);
+      });
+      td.addEventListener('blur', () => {
+        if (!hasFullAccess()) return;
+        const list = DB.get('checks', []); const row = list.find(x => x.id === id);
+        const col = CHECK_COLS[Array.from(tr.children).indexOf(td)];
+        const value = td.textContent.trim().slice(0, 100);
+        td.textContent = value;
+        if (row && row[col] !== value) { row[col] = value; DB.set('checks', list); toast('Сохранено', 'ok'); }
+      });
+    });
+    tr.querySelector('.cell-day')?.addEventListener('change', e => saveCell(id, 'day', e.target.value));
+    tr.querySelector('.cell-status')?.addEventListener('change', e => saveCell(id, 'status', e.target.value));
+    tr.querySelector('.edit-check')?.addEventListener('click', () => {
+      checkModal(DB.get('checks', []).find(x => x.id === id));
+    });
+    tr.querySelector('.del-check')?.addEventListener('click', () => {
+      if (!hasFullAccess()) return;
+      if (!confirm('Удалить строку графика?')) return;
+      const list = DB.get('checks', []);
+      const row = list.find(x => x.id === id);
+      DB.set('checks', list.filter(x => x.id !== id));
+      if (row) logAction('Удалил запись из графика проверок: ' + row.day + ', ' + row.fraction);
+      toast('Строка удалена', 'ok'); renderChecks(root);
+    });
+  });
+}
+function checkModal(existing) {
+  if (!hasFullAccess()) return;
+  openModal(
+    '<h3>' + (existing ? 'Редактировать запись графика' : 'Новая запись графика') + '</h3>' +
+    '<form id="cForm">' +
+    '<label style="font-size:12px;color:var(--muted)">День недели</label>' +
+    '<select id="cDay">' + WEEK_DAYS.map(d => '<option' + (d === existing?.day ? ' selected' : '') + '>' + d + '</option>').join('') + '</select>' +
+    '<input type="text" id="cFraction" maxlength="100" placeholder="Фракция" value="' + esc(existing?.fraction || '') + '" required>' +
+    '<input type="text" id="cTime" maxlength="100" placeholder="Время (18:00)" value="' + esc(existing?.time || '') + '" required>' +
+    '<input type="text" id="cInsp" maxlength="32" placeholder="Ответственный от Insp" value="' + esc(existing?.insp || '') + '" required>' +
+    '<label style="font-size:12px;color:var(--muted)">Статус проверки</label>' +
+    '<select id="cStatus">' + CHECK_STATUSES.map(s => '<option' + (s === existing?.status ? ' selected' : '') + '>' + s + '</option>').join('') + '</select>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+    '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>'
+  );
+  $('#cancelM').addEventListener('click', closeModal);
+  $('#cForm').addEventListener('submit', e => {
+    if (!hasFullAccess()) return;
+    e.preventDefault();
+    const list = DB.get('checks', []);
+    const day = $('#cDay').value;
+    const status = $('#cStatus').value;
+    if (!WEEK_DAYS.includes(day) || !CHECK_STATUSES.includes(status)) return toast('Некорректное значение поля', 'err');
+    const data = {
+      day, fraction: clip($('#cFraction').value.trim(), 100),
+      time: clip($('#cTime').value.trim(), 100), insp: clip($('#cInsp').value.trim(), 100), status
+    };
+    if (!data.fraction || !data.time || !data.insp) return toast('Заполните все поля', 'err');
+    if (existing) {
+      const target = list.find(x => x.id === existing.id);
+      if (target) Object.assign(target, data);
+    } else {
+      if (list.length >= 500) return toast('Достигнут лимит записей графика (500)', 'err');
+      list.push({ id: nextId('checks'), ...data });
+      logAction('Добавил запись в график проверок: ' + data.day + ', ' + data.fraction);
+    }
+    DB.set('checks', list);
+    closeModal(); toast('Сохранено', 'ok');
+    renderChecks($('#mainContent'));
+  });
+}
+
+function saveCell(id, col, val) {
+  if (!hasFullAccess() || !CHECK_COLS.includes(col)) return;
+  const value = clip(val, 100);
+  if (col === 'day' && !WEEK_DAYS.includes(value)) return;
+  if (col === 'status' && !CHECK_STATUSES.includes(value)) return;
+  const list = DB.get('checks', []); const row = list.find(x => x.id === id);
+  if (row) { row[col] = value; DB.set('checks', list); toast('Сохранено', 'ok'); }
+}
+
+/* ============================  СПИСКИ ПЕРСОНАЛА  ============================ */
+const STAFF_CONFIG = {
+  judges: { title: 'Список Судей', sub: 'Судейская коллегия портала.' },
+  insp:   { title: 'Список сотрудников Insp', sub: 'Отдел инспекции.' },
+  admins: { title: 'Список Администрации', sub: 'Высшая администрация и следящие.' }
+};
+
+function renderStaff(root, section) {
+  const cfg = STAFF_CONFIG[section];
+  const people = DB.get(section, []) || [];
+  const editable = canEditLists();
+  const roleOptions = section === 'judges' ? ['Судья']
+    : section === 'insp' ? ['Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp']
+    : FULL_ACCESS.concat(['Губернатор', 'Вице-губернатор']);
+
+  root.innerHTML =
+    '<div class="page-head" style="display:flex;flex-wrap:wrap;gap:10px"><div><h2>' + esc(cfg.title) + '</h2><p>' + esc(cfg.sub) + '</p></div>' +
+    (editable ? '<div class="actions"><button class="btn btn-primary btn-sm" id="addPerson">+ Добавить запись</button></div>' : '') + '</div>' +
+    '<div class="person-grid">' +
+    (people.length ? people.map(p =>
+      '<div class="person-card glass" data-id="' + esc(p.id) + '">' +
+        '<div class="person-top"><div class="avatar">' + esc(initials(p.nick)) + '</div>' +
+        '<div><div class="person-name">' + esc(p.nick) + '</div><div class="person-role">' + esc(p.role) + '</div></div></div>' +
+        '<div class="person-meta">' +
+          '<span>' + icon(NAV_ICONS.chat) + ' VK: ' + esc(p.vk || '—') + '</span>' +
+          '<span>' + icon(NAV_ICONS.chat) + ' Discord: ' + esc(p.discord || '—') + '</span>' +
+          '<span>Выговоры: <b class="strikes ' + (Number(p.strikes) >= 2 ? 'high' : Number(p.strikes) === 1 ? 'mid' : 'low') + '">' + esc(p.strikes || 0) + '/3</b></span>' +
+        '</div>' +
+        (editable ? '<div class="person-actions">' +
+          '<span class="status-pill ' + ((p.strikes || 0) >= 3 ? 'rejected' : (p.strikes || 0) >= 1 ? 'pending' : 'approved') + '">' + ((p.strikes || 0) >= 3 ? 'Уволен' : 'Активен') + '</span>' +
+          '<button class="btn btn-icon edit-p" title="Редактировать">' + '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></button>' +
+          '<button class="btn btn-icon danger del-p" title="Удалить">' + '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg></button>' +
+        '</div>' : '') + '</div>'
+    ).join('') : '<div class="panel glass empty-state" style="grid-column:1/-1">Список пуст</div>') + '</div>';
+
+  if (!editable) return;
+  $('#addPerson').addEventListener('click', () => personModal(section, roleOptions, null));
+  root.querySelectorAll('.person-card').forEach(card => {
+    const id = Number(card.dataset.id);
+    card.querySelector('.edit-p')?.addEventListener('click', () => {
+      personModal(section, roleOptions, DB.get(section).find(x => x.id === id));
+    });
+    card.querySelector('.del-p')?.addEventListener('click', () => {
+      if (!hasFullAccess()) return;
+      if (!confirm('Удалить сотрудника из списка?')) return;
+      const list = DB.get(section);
+      const person = list.find(x => x.id === id);
+      DB.set(section, list.filter(x => x.id !== id));
+      if (person) logAction('Удалил запись из списка «' + cfg.title + '»: ' + person.nick);
+      toast('Удалено', 'ok'); renderStaff(root, section);
+    });
+  });
+}
+
+function personModal(section, roleOptions, existing) {
+  if (!hasFullAccess()) return;
+  openModal(
+    '<h3>' + (existing ? 'Редактировать сотрудника' : 'Новый сотрудник') + '</h3>' +
+    '<form id="pForm">' +
+    '<input type="text" id="pNick" maxlength="32" placeholder="Nick_Name" value="' + esc(existing?.nick || '') + '" required>' +
+    '<select id="pRole">' + roleOptions.map(r => '<option' + (r === existing?.role ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>' +
+    '<input type="text" id="pVk" maxlength="100" placeholder="ВК (vk.com/...)" value="' + esc(existing?.vk || '') + '">' +
+    '<input type="text" id="pDiscord" maxlength="100" placeholder="Discord (nick#0000)" value="' + esc(existing?.discord || '') + '">' +
+    '<label style="font-size:12px;color:var(--muted)">Выговоры (0–3)</label>' +
+    '<input type="number" id="pStrikes" min="0" max="3" value="' + (existing?.strikes || 0) + '">' +
+    '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+    '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>'
+  );
+  $('#cancelM').addEventListener('click', closeModal);
+  $('#pForm').addEventListener('submit', e => {
+    if (!hasFullAccess()) return;
+    e.preventDefault();
+    const list = DB.get(section, []);
+    const nick = clip($('#pNick').value.trim(), 32);
+    const role = $('#pRole').value;
+    if (!NICK_PATTERN.test(nick)) return toast('Ник должен быть в формате Nick_Name, например Ivan_Petrov', 'err');
+    if (!roleOptions.includes(role)) return toast('Некорректная роль', 'err');
+    const data = {
+      nick, role,
+      vk: clip($('#pVk').value.trim(), 100), discord: clip($('#pDiscord').value.trim(), 100),
+      strikes: Math.min(3, Math.max(0, Math.floor(Number($('#pStrikes').value) || 0)))
+    };
+    if (existing) {
+      const target = list.find(x => x.id === existing.id);
+      if (target) {
+        const prevStrikes = target.strikes || 0;
+        Object.assign(target, data);
+        if (prevStrikes !== data.strikes) {
+          logAction('Изменил выговоры у ' + data.nick + ': ' + prevStrikes + '/3 → ' + data.strikes + '/3');
+        }
+      }
+    } else {
+      if (list.length >= 500) return toast('Достигнут лимит записей списка (500)', 'err');
+      list.push({ id: nextId(section), ...data });
+      logAction('Добавил запись в список «' + STAFF_CONFIG[section].title + '»: ' + data.nick);
+    }
+    DB.set(section, list);
+    closeModal(); toast('Сохранено', 'ok');
+    renderStaff($('#mainContent'), section);
+  });
+}
+
+/* ============================  ЗАЯВКИ НА ДОСТУП  ============================ */
+function renderAccessRequests(root) {
+  const reqs = (DB.get('accessRequests', []) || []).slice().sort((a, b) => b.time - a.time);
+  const statusLabels = { pending: 'На рассмотрении', approved: 'Одобрено', rejected: 'Отклонено' };
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.accessReq.title) + '</h2><p>Одобряйте или отклоняйте заявки на регистрацию в портале.</p></div>' +
+    (reqs.length ? reqs.map(r =>
+      '<div class="request-card glass" data-id="' + esc(r.id) + '">' +
+        '<div class="req-info"><div class="req-nick">' + esc(r.nick) + '</div>' +
+        '<div class="req-role">' + esc(r.role) + '</div>' +
+        '<div class="req-time">' + new Date(r.time).toLocaleString('ru-RU') + '</div></div>' +
+        '<span class="status-pill ' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? r.status : 'rejected') + '">' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? statusLabels[r.status] : 'Отклонено') + '</span>' +
+        (r.status === 'pending' ? '<div class="request-actions">' +
+          '<button class="btn btn-ok btn-sm approve-r">Одобрить</button>' +
+          '<button class="btn btn-danger btn-sm reject-r">Отклонить</button></div>' : '') +
+      '</div>'
+    ).join('') : '<div class="panel glass empty-state">Заявок нет</div>');
+
+  root.querySelectorAll('.request-card').forEach(card => {
+    const id = Number(card.dataset.id);
+    card.querySelector('.approve-r')?.addEventListener('click', () => setReqStatus(id, 'approved', root));
+    card.querySelector('.reject-r')?.addEventListener('click', () => setReqStatus(id, 'rejected', root));
+  });
+}
+
+function setReqStatus(id, status, root) {
+  if (!hasFullAccess() || !['approved', 'rejected'].includes(status)) return;
+  const reqs = DB.get('accessRequests', []);
+  const r = reqs.find(x => x.id === id);
+  if (!r) return toast('Заявка не найдена', 'err');
+  if (status === 'approved') {
+    const roleAllowed = ROLES.some(x => !x.full && x.name === r.role) || isSeedFullAccount(r.nick, r.role);
+    if (!roleAllowed) {
+      return toast('Привилегированную роль нельзя выдать через обычную заявку', 'err');
+    }
+    if (!isHexString(r.passwordSalt, 32) || !isHexString(r.passwordHash, 64)) {
+      return toast('У заявки нет корректного пароля. Отклоните её — пользователь сможет подать заявку заново.', 'err');
+    }
+  }
+  r.status = status;
+  DB.set('accessRequests', reqs);
+  logAction((status === 'approved' ? 'Одобрил заявку: ' : 'Отклонил заявку: ') + r.nick + ' (' + r.role + ')');
+  toast(status === 'approved' ? 'Заявка одобрена' : 'Заявка отклонена', status === 'approved' ? 'ok' : 'info');
+  renderAccessRequests(root);
+  updateNavBadges();
+}
+
+/* ============================  ПОМОЩЬ МОДЕРАЦИИ (ПАНЕЛЬ)  ============================ */
+function renderHelpDesk(root) {
+  const items = (DB.get('helpRequests', []) || []).slice().sort((a, b) => b.time - a.time);
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.helpDesk.title) + '</h2><p>Обращения пользователей с экрана входа.</p></div>' +
+    (items.length ? items.map(h =>
+      '<div class="panel glass" data-id="' + esc(h.id) + '">' +
+        '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+        '<b style="font-family:Montserrat">' + esc(h.nick) + '</b>' +
+        '<span class="status-pill ' + (h.status === 'open' ? 'pending' : 'approved') + '">' + (h.status === 'open' ? 'Открыт' : 'Отвечен') + '</span>' +
+        '<span class="muted" style="font-size:11.5px">' + new Date(h.time).toLocaleString('ru-RU') + '</span></div>' +
+        '<p style="font-size:13.5px;line-height:1.6;margin-bottom:12px">' + esc(h.message) + '</p>' +
+        (h.reply ? '<div style="font-size:13px;background:rgba(45,212,167,.08);border:1px solid rgba(45,212,167,.25);border-radius:10px;padding:10px 14px"><b style="color:var(--ok)">Ответ:</b> ' + esc(h.reply) + '</div>'
+         : '<div style="display:flex;gap:8px"><input type="text" class="help-reply" maxlength="1000" placeholder="Ваш ответ..."><button class="btn btn-ok btn-sm send-reply">Ответить</button></div>') +
+      '</div>'
+    ).join('') : '<div class="panel glass empty-state">Обращений нет</div>');
+
+  root.querySelectorAll('.panel[data-id]').forEach(panel => {
+    const id = Number(panel.dataset.id);
+    panel.querySelector('.send-reply')?.addEventListener('click', () => {
+      if (!hasFullAccess()) return;
+      const text = clip(panel.querySelector('.help-reply').value.trim(), 1000);
+      if (!text) return toast('Введите ответ', 'err');
+      const list = DB.get('helpRequests', []);
+      const h = list.find(x => x.id === id);
+      if (!h) return toast('Обращение не найдено', 'err');
+      h.reply = text; h.status = 'answered'; DB.set('helpRequests', list);
+      toast('Ответ отправлен', 'ok'); renderHelpDesk(root); updateNavBadges();
+    });
+  });
+}
+
+/* ============================  ЛОГИ ДЕЙСТВИЙ  ============================ */
+function renderLogs(root) {
+  const logs = DB.get('logs', []) || [];
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.logs.title) + '</h2>' +
+    '<p>Одобрение и отклонение заявок, изменения списков, графика и выговоров.</p></div>' +
+    (logs.length
+      ? '<div class="table-wrap"><table><thead><tr><th>Время</th><th>Nick_Name</th><th>Роль</th><th>Действие</th></tr></thead><tbody>' +
+        logs.map(entry =>
+          '<tr><td>' + esc(new Date(entry.time).toLocaleString('ru-RU')) + '</td>' +
+          '<td>' + esc(entry.nick) + '</td>' +
+          '<td>' + esc(entry.role) + '</td>' +
+          '<td class="log-action">' + esc(entry.action) + '</td></tr>'
+        ).join('') +
+        '</tbody></table></div>'
+      : '<div class="panel glass empty-state">Записей пока нет</div>');
+}
+
+/* ============================  СВЯЗЬ СО СЛЕДЯЩИМИ (ЧАТ)  ============================ */
+function renderChat(root) {
+  if (!state.user) return;
+  const isAdmin = canEditAll();
+  const isUser = !isAdmin; // Судья/Insp/Губернатор — создают тикеты
+  const tickets = (DB.get('chatTickets', []) || [])
+    .filter(t => t && Array.isArray(t.messages) && (isAdmin || t.authorNick === state.user.nick))
+    .slice().sort((a, b) => b.createdAt - a.createdAt);
+  const active = tickets.find(t => t.id === state.currentTicket) || (isAdmin ? tickets[0] : null);
+
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.chat.title) + '</h2>' +
+    '<p>' + (isAdmin ? 'Обращения сотрудников и судей. Выберите тикет и ответьте.' : 'Напишите следящим — они ответят в этом окне.') + '</p></div>' +
+    '<div class="chat-layout">' +
+      '<div class="chat-list glass" id="ticketList">' +
+        (isUser ? '<button class="btn btn-primary btn-sm full-w" id="newTicket" style="margin-bottom:10px">+ Новое обращение</button>' : '') +
+        (tickets.length ? tickets.map(t => {
+          const unread = isUser ? t.messages.filter(m => m.from === 'admin' && !m.readByUser).length : 0;
+          return '<div class="chat-ticket' + (active?.id === t.id ? ' active' : '') + '" data-id="' + esc(t.id) + '">' +
+            (unread ? '<span class="t-unread">' + unread + '</span>' : '') +
+            '<div class="t-name">' + esc(t.authorNick) + ' · ' + esc(t.authorRole) + '</div>' +
+            '<div class="t-preview">' + esc(t.subject) + '</div></div>';
+        }).join('') : '<div class="muted" style="font-size:12.5px;padding:10px">Обращений пока нет</div>') +
+      '</div>' +
+      '<div class="chat-window glass" id="chatWindow">' +
+        (active ? renderChatWindow(active, isAdmin) :
+          '<div class="chat-empty">' + icon(NAV_ICONS.chat) + '<span>' + (isAdmin ? 'Выберите обращение слева' : 'Создайте новое обращение') + '</span></div>') +
+      '</div>' +
+    '</div>';
+
+  $('#newTicket')?.addEventListener('click', newTicketModal);
+  root.querySelectorAll('.chat-ticket').forEach(el =>
+    el.addEventListener('click', () => { state.currentTicket = Number(el.dataset.id); renderChat(root); }));
+
+  const input = $('#chatInput');
+  if (input) {
+    $('#sendMsg').addEventListener('click', sendChatMsg);
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') sendChatMsg(); });
+    const msgs = $('#chatMsgs');
+    msgs.scrollTop = msgs.scrollHeight;
+    if (!isAdmin && active) {
+      // Отмечаем прочитанными только сообщения этого тикета, не затрагивая остальные тикеты в БД
+      const allTickets = DB.get('chatTickets', []);
+      const mine = allTickets.find(t => t && t.id === active.id);
+      let changed = false;
+      if (mine && Array.isArray(mine.messages)) {
+        mine.messages.forEach(m => {
+          if (m && m.from === 'admin' && !m.readByUser) { m.readByUser = true; changed = true; }
+        });
+      }
+      if (changed) DB.set('chatTickets', allTickets);
+    }
+  }
+}
+
+function renderChatWindow(t, isAdmin) {
+  const myFrom = isAdmin ? 'admin' : 'user';
+  return '<div class="chat-head">' + esc(t.authorNick) + ' · ' + esc(t.authorRole) +
+    ' <span class="status-pill violet" style="margin-left:auto">' + esc(t.subject) + '</span></div>' +
+    '<div class="chat-msgs" id="chatMsgs">' +
+    (t.messages.length ? t.messages.map(m =>
+      '<div class="msg ' + (m.from === myFrom ? 'mine' : 'theirs') + '">' +
+      '<div class="msg-meta">' + esc(m.nick) + ' · ' + esc(m.role) + ' · ' + new Date(m.time).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + '</div>' +
+      esc(m.text) + '</div>'
+    ).join('') : '<div class="muted" style="text-align:center">Сообщений нет</div>') + '</div>' +
+    '<div class="chat-input-row"><input type="text" id="chatInput" maxlength="1000" placeholder="Введите сообщение...">' +
+    '<button class="btn btn-primary btn-sm" id="sendMsg">Отправить</button></div>';
+}
+
+function sendChatMsg() {
+  const input = $('#chatInput');
+  const text = clip(input.value.trim(), 1000);
+  if (!text) return;
+  if (!state.user) return;
+  const tickets = DB.get('chatTickets', []);
+  const t = tickets.find(x => x.id === state.currentTicket);
+  if (!t || !Array.isArray(t.messages)) return;
+  if (!hasFullAccess() && t.authorNick !== state.user.nick) return toast('Нет доступа к этому обращению', 'err');
+  if (t.messages.length >= 500) return toast('Достигнут лимит сообщений в обращении (500)', 'err');
+  if (!checkCooldown('chat')) return;
+  t.messages.push({ from: canEditAll() ? 'admin' : 'user', nick: state.user.nick, role: state.user.role, text, time: Date.now() });
+  DB.set('chatTickets', tickets);
+  renderChat($('#mainContent'));
+}
+
+function newTicketModal() {
+  if (!state.user || hasFullAccess()) return;
+  openModal(
+    '<h3>Новое обращение к следящим</h3>' +
+    '<form id="tForm"><input type="text" id="tSubject" maxlength="100" placeholder="Тема обращения" required>' +
+    '<textarea id="tText" maxlength="1000" placeholder="Ваше сообщение..." required></textarea>' +
+    '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+    '<button type="submit" class="btn btn-primary">Создать</button></div></form>'
+  );
+  $('#cancelM').addEventListener('click', closeModal);
+  $('#tForm').addEventListener('submit', e => {
+    e.preventDefault();
+    if (!state.user || hasFullAccess()) return;
+    const subject = clip($('#tSubject').value.trim(), 100);
+    const text = clip($('#tText').value.trim(), 1000);
+    if (!subject || !text) return toast('Заполните тему и сообщение', 'err');
+    const tickets = DB.get('chatTickets', []);
+    if (tickets.length >= 500) return toast('Достигнут лимит обращений (500)', 'err');
+    if (!checkCooldown('chat')) return;
+    const t = {
+      id: nextId('tickets'), authorNick: state.user.nick, authorRole: state.user.role,
+      subject, createdAt: Date.now(),
+      messages: [{ from: 'user', nick: state.user.nick, role: state.user.role, text, time: Date.now() }]
+    };
+    tickets.push(t);
+    DB.set('chatTickets', tickets);
+    state.currentTicket = t.id;
+    closeModal(); toast('Обращение создано', 'ok');
+    renderChat($('#mainContent'));
+  });
+}
+
+/* ============================  СТАРТ  ============================ */
+$('#logoutBtn').addEventListener('click', logout);
+$('#burger').addEventListener('click', () => {
+  $('#sidebar').classList.toggle('open');
+  $('#burger').classList.toggle('open');
+});
+initAuthScreen();

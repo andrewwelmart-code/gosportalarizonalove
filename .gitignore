@@ -1,0 +1,19 @@
+# Зависимости и сборка (пересобираются командой npm run build / в GitHub Actions)
+node_modules/
+dist/
+
+# Служебные файлы Bolt и локальные логи
+.bolt/
+*.log
+npm-debug.log*
+
+# Секреты и локальные настройки
+.env
+.env.*
+!.env.example
+
+# Редакторы и ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
