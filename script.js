@@ -5,8 +5,9 @@
    Общая облачная база: DB_CONFIG.firebase.config.databaseURL + /portalData.json
    - при открытии сайта данные загружаются из облака; если там null — туда
      автоматически загружаются стартовые данные (SEED) с аккаунтом Samuel_Sung;
-   - каждое изменение (DB.set) сразу отправляется PATCH-запросом в облако;
-   - каждые 5 секунд выполняется фоновый GET-опрос, и интерфейс обновляется
+   - каждое изменение (DB.set) отправляется в облако: accessRequests — через
+     PUT в /portalData/accessRequests.json, остальные ключи — через PATCH;
+   - каждые 4 секунды выполняется фоновый GET-опрос, и интерфейс обновляется
      без перезагрузки страницы (заявки, чат, списки, счётчики);
    - localStorage используется только как офлайн-кэш и для сессии/защиты от
      перебора; источник истины при работе в сети — облачная база Firebase.
@@ -47,7 +48,7 @@ const DB_CONFIG = {
   firebase: {
     enabled: true,
     dataPath: 'portalData.json',  // узел базы: https://.../portalData.json
-    pollIntervalMs: 5000,          // фоновый авто-опрос облака раз в 5 секунд
+    pollIntervalMs: 4000,          // фоновый авто-опрос облака каждые 4 секунды
     config: {
       databaseURL: 'https://arizona-gos-portal-default-rtdb.firebaseio.com',
       projectId: 'arizona-gos-portal'
@@ -62,22 +63,34 @@ const CLOUD_KEYS = [
 const CLOUD_BASE_URL = String(DB_CONFIG.firebase.config.databaseURL || '').replace(/\/+$/, '');
 const CLOUD_DATA_URL = CLOUD_BASE_URL + '/' + (DB_CONFIG.firebase.dataPath || 'portalData.json');
 
+const CLOUD_NODE_BASE_URL = CLOUD_DATA_URL.replace(/\.json$/i, '');
+
 // Единое состояние синхронизации с Firebase (один механизм push/pull на весь портал).
 const CLOUD_SYNC = {
   ready: false,        // включает автоотправку только после первичной загрузки страницы
   isPushing: false,
   isPulling: false,
   pendingPush: false,
-  pushTimer: null
+  pushTimer: null,
+  dirtyKeys: new Set(), // ключи с локальными изменениями, ещё не подтверждёнными облаком
+  revision: 0           // растёт при каждом локальном изменении — защита от устаревшего GET
 };
 
 function isCloudEnabled() {
   return DB_CONFIG.firebase.enabled === true && Boolean(CLOUD_DATA_URL);
 }
 
-// Дебаунс 300 мс: несколько подряд идущих DB.set отправляются одним PUT.
-function scheduleCloudPush(delayMs = 300) {
+function cloudKeyUrl(key) {
+  return CLOUD_NODE_BASE_URL + '/' + encodeURIComponent(key) + '.json';
+}
+
+// Дебаунс 300 мс: несколько подряд идущих DB.set отправляются одним пакетом.
+function scheduleCloudPush(keys, delayMs = 300) {
   if (!CLOUD_SYNC.ready || !isCloudEnabled()) return;
+  const list = Array.isArray(keys) ? keys : (keys ? [keys] : []);
+  for (const key of list) {
+    if (CLOUD_KEYS.includes(key)) CLOUD_SYNC.dirtyKeys.add(key);
+  }
   clearTimeout(CLOUD_SYNC.pushTimer);
   CLOUD_SYNC.pushTimer = setTimeout(() => {
     CLOUD_SYNC.pushTimer = null;
@@ -206,7 +219,8 @@ const DB = {
     writeLocalData(key, value);
     // Любое изменение облачных данных автоматически отправляется в Firebase.
     if (DB_CONFIG.firebase.enabled === true && CLOUD_KEYS.includes(key)) {
-      scheduleCloudPush();
+      CLOUD_SYNC.revision++;
+      scheduleCloudPush(key);
     }
   },
   // Запись только в локальный кэш — используется при применении данных из Firebase,
@@ -659,6 +673,8 @@ function initAuthScreen() {
     catch { return toast('Не удалось создать защищённый пароль. Откройте сайт по HTTPS и обновите страницу.', 'err'); }
     reqs.push({ id: nextId('access'), nick, role, passwordSalt, passwordHash, status: 'pending', time: Date.now() });
     DB.set('accessRequests', reqs);
+    // Не ждём дебаунс: сразу отправляем именно accessRequests в /portalData/accessRequests.json.
+    pushCloudData('accessRequests');
     sessionStorage.setItem('gosPortal_pending', JSON.stringify({ nick, role }));
     showPending({ nick, role });
   });
@@ -1878,45 +1894,118 @@ function newTicketModal() {
 }
 
 /* === СИНХРОНИЗАЦИЯ С FIREBASE REALTIME DATABASE === */
-function buildCloudPayload() {
+function buildCloudPayload(keys) {
+  const list = Array.isArray(keys) ? keys : CLOUD_KEYS;
   const payload = {};
-  for (const key of CLOUD_KEYS) {
+  for (const key of list) {
     const value = DB.get(key, null);
     if (value !== null && value !== undefined) payload[key] = value;
   }
   return payload;
 }
 
-// Отправляет весь актуальный набор CLOUD_KEYS в Firebase (PUT /portalData.json).
-async function pushCloudData() {
+function sameCloudValue(a, b) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+// Отправляет в Firebase только изменённые ключи:
+// accessRequests — PUT в /portalData/accessRequests.json (отдельный узел),
+// остальные ключи — PATCH в /portalData.json (не затрагивает чужие данные).
+async function pushCloudData(keys) {
   if (!isCloudEnabled()) return false;
+  const requested = Array.isArray(keys) ? keys : (keys ? [keys] : []);
+  for (const key of requested) {
+    if (CLOUD_KEYS.includes(key)) CLOUD_SYNC.dirtyKeys.add(key);
+  }
+  if (!CLOUD_SYNC.ready) return false;
+
   if (CLOUD_SYNC.isPushing) {
     CLOUD_SYNC.pendingPush = true;
     return false;
   }
   CLOUD_SYNC.isPushing = true;
+  let hadFailure = false;
   try {
     // Гарантируем, что аккаунт Samuel_Sung с корректными хэшами попадёт в облако.
     ensureSeedAccounts();
-    const payload = buildCloudPayload();
-    const res = await fetch(CLOUD_DATA_URL, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) {
-      console.error('Firebase PUT error:', res.status);
-      return false;
+    clearTimeout(CLOUD_SYNC.pushTimer);
+    CLOUD_SYNC.pushTimer = null;
+
+    const keysToPush = [...CLOUD_SYNC.dirtyKeys];
+    if (!keysToPush.length) return true;
+
+    const otherKeys = keysToPush.filter(k => k !== 'accessRequests');
+    const pushedValues = {};
+
+    if (keysToPush.includes('accessRequests')) {
+      const accessList = DB.get('accessRequests', []);
+      const list = Array.isArray(accessList) ? accessList : [];
+      const pendingCount = list.filter(r => r && r.status === 'pending').length;
+      const url = cloudKeyUrl('accessRequests');
+      console.log('[Firebase PUSH] accessRequests → PUT ' + url + ' (' + list.length + ' записей, pending: ' + pendingCount + ')');
+      try {
+        const res = await fetch(url, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(list)
+        });
+        if (!res.ok) {
+          hadFailure = true;
+          console.error('[Firebase PUSH] accessRequests FAILED: HTTP ' + res.status);
+        } else {
+          pushedValues.accessRequests = list;
+          console.log('[Firebase PUSH] accessRequests OK: HTTP ' + res.status + ' (' + list.length + ' записей)');
+        }
+      } catch (e) {
+        hadFailure = true;
+        console.error('[Firebase PUSH] accessRequests FAILED:', e);
+      }
     }
-    return true;
+
+    if (otherKeys.length) {
+      const payload = buildCloudPayload(otherKeys);
+      console.log('[Firebase PUSH] PATCH ' + otherKeys.join(', ') + ' → ' + CLOUD_DATA_URL);
+      try {
+        const res = await fetch(CLOUD_DATA_URL, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          hadFailure = true;
+          console.error('[Firebase PUSH] PATCH FAILED: HTTP ' + res.status + ' (' + otherKeys.join(', ') + ')');
+        } else {
+          for (const key of otherKeys) {
+            pushedValues[key] = payload[key] === undefined ? null : payload[key];
+          }
+          console.log('[Firebase PUSH] PATCH OK: HTTP ' + res.status + ' (' + otherKeys.join(', ') + ')');
+        }
+      } catch (e) {
+        hadFailure = true;
+        console.error('[Firebase PUSH] PATCH FAILED:', e);
+      }
+    }
+
+    // Снимаем с очереди только то, что реально ушло и не изменилось во время запроса.
+    for (const key of Object.keys(pushedValues)) {
+      if (!CLOUD_SYNC.dirtyKeys.has(key)) continue;
+      if (sameCloudValue(DB.get(key, null), pushedValues[key])) {
+        CLOUD_SYNC.dirtyKeys.delete(key);
+      }
+    }
+    return !hadFailure;
   } catch (e) {
-    console.error('Firebase PUT failed:', e);
+    hadFailure = true;
+    console.error('[Firebase PUSH] critical error:', e);
     return false;
   } finally {
     CLOUD_SYNC.isPushing = false;
-    if (CLOUD_SYNC.pendingPush) {
+    if (CLOUD_SYNC.dirtyKeys.size > 0) {
+      const delay = (CLOUD_SYNC.pendingPush || !hadFailure) ? 300 : 5000;
       CLOUD_SYNC.pendingPush = false;
-      scheduleCloudPush();
+      scheduleCloudPush(null, delay);
+    } else {
+      CLOUD_SYNC.pendingPush = false;
     }
   }
 }
@@ -1924,41 +2013,70 @@ async function pushCloudData() {
 // Загружает данные из Firebase. Если узел пуст — загружает стартовые данные в облако.
 async function pullCloudData() {
   if (!isCloudEnabled() || !CLOUD_SYNC.ready) return;
-  // Не перетираем локальные изменения, которые ещё не успели отправиться в облако.
+  // Не начинаем GET, пока есть неотправленные локальные изменения или идёт отправка.
   if (CLOUD_SYNC.isPushing || CLOUD_SYNC.isPulling || CLOUD_SYNC.pushTimer) return;
   CLOUD_SYNC.isPulling = true;
+  const startedAt = Date.now();
+  const startRevision = CLOUD_SYNC.revision;
   try {
-    const res = await fetch(CLOUD_DATA_URL + '?t=' + Date.now(), { cache: 'no-store' });
+    const res = await fetch(CLOUD_DATA_URL + '?t=' + startedAt, { cache: 'no-store' });
     if (!res.ok) {
-      console.error('Firebase GET error:', res.status);
+      console.error('[Firebase PULL] GET FAILED: HTTP ' + res.status);
       return;
     }
     const data = await res.json();
     if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-      await pushCloudData();
+      console.log('[Firebase PULL] облако пусто (null) — загружаю стартовые данные');
+      await pushCloudData(CLOUD_KEYS);
       return;
     }
 
-    let changed = false;
+    // Пока шёл GET, пользователь мог добавить заявку/изменить данные.
+    // Такой ответ устарел: не перетираем им локальные изменения, дождёмся следующего опроса.
+    if (CLOUD_SYNC.revision !== startRevision || CLOUD_SYNC.dirtyKeys.size > 0) {
+      console.log('[Firebase PULL] пропуск: есть локальные изменения, ожидающие отправки в Firebase');
+      return;
+    }
+
+    const changedKeys = [];
     for (const key of CLOUD_KEYS) {
       const cloudValue = data[key];
       if (cloudValue === undefined || cloudValue === null) continue;
-      if (JSON.stringify(DB.get(key, null)) !== JSON.stringify(cloudValue)) {
+      if (!sameCloudValue(DB.get(key, null), cloudValue)) {
         DB.setLocal(key, cloudValue);
-        changed = true;
+        changedKeys.push(key);
       }
     }
 
-    // После загрузки из Firebase проверяем/восстанавливаем аккаунт создателя.
-    if (ensureSeedAccounts()) changed = true;
+    if (changedKeys.includes('accessRequests')) {
+      const list = DB.get('accessRequests', []);
+      const pending = (Array.isArray(list) ? list : []).filter(r => r && r.status === 'pending').length;
+      console.log('[Firebase PULL] accessRequests обновлены: ' + (Array.isArray(list) ? list.length : 0) + ' записей, pending: ' + pending);
+    }
 
+    // После загрузки из Firebase проверяем/восстанавливаем аккаунт создателя.
+    if (ensureSeedAccounts() && !changedKeys.includes('accessRequests')) {
+      changedKeys.push('accessRequests');
+    }
+
+    const cloudRequestsCount = Array.isArray(data.accessRequests) ? data.accessRequests.length : 0;
+    console.log('[Firebase PULL] OK: заявок в облаке ' + cloudRequestsCount + ', обновлено ключей: ' + changedKeys.length +
+      (changedKeys.length ? ' (' + changedKeys.join(', ') + ')' : ''));
+
+    const changed = changedKeys.length > 0;
+    const accessChanged = changedKeys.includes('accessRequests');
     if (changed && state.user) {
       const active = document.activeElement;
       const isTyping = active && typeof active.matches === 'function' && active.matches('input, textarea, select');
-      if (!isTyping) render();
+      // Список заявок и красный счётчик в меню обновляем обязательно, даже если фокус остался в поле.
+      if (!isTyping || (accessChanged && state.currentSection === 'accessReq')) {
+        render();
+      } else {
+        updateNavBadges();
+      }
     }
   } catch (e) {
-    console.error('Firebase GET failed:', e);
+    console.error('[Firebase PULL] GET failed:', e);
   } finally {
     CLOUD_SYNC.isPulling = false;
   }
@@ -1968,7 +2086,7 @@ function initDirectFirebaseSyncV2() {
   if (!isCloudEnabled()) return;
   CLOUD_SYNC.ready = true;
   pullCloudData();
-  setInterval(pullCloudData, DB_CONFIG.firebase.pollIntervalMs || 5000);
+  setInterval(pullCloudData, DB_CONFIG.firebase.pollIntervalMs || 4000);
 }
 
 /* ============================  СТАРТ  ============================ */
