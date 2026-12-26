@@ -2,12 +2,13 @@
    ГОС ПОРТАЛ — Arizona RP | script.js
    ============================================================================
    ХРАНЕНИЕ ДАННЫХ
-   - Заявки на доступ (accessRequests) синхронизируются с Firebase Realtime
-     Database одним модулем REQUESTS_SYNC в конце файла:
+   - Облачные массивы accessRequests и strikeTasks синхронизируются с Firebase
+     Realtime Database:
        PUT   /portalData/accessRequests/<id>.json  — новая заявка;
        PATCH /portalData/accessRequests/<id>.json  — статус, роль и контакты;
-       GET   /portalData/accessRequests.json       — опрос раз в 3 секунды.
-   - Остальные данные и настройки r-arrow хранятся локально в localStorage.
+       PUT/PATCH/DELETE /portalData/strikeTasks/<id>.json — запросы заданий;
+       GET   /portalData/strikeTasks.json — опрос раз в 3 секунды.
+   - Остальные данные хранятся локально в localStorage.
    - localStorage также используется для сессии и защиты от перебора паролей.
    ============================================================================ */
 
@@ -113,6 +114,7 @@ const SECTION_ACCESS = {
   admins:      { title: 'Список Администрации', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
   chat:        { title: 'Связь со следящими',   roles: ['Судья', 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
   accessReq:   { title: 'Заявки на доступ',     roles: FULL_ACCESS,                                            edit: true },
+  strikeTasks: { title: 'Запрос задания на снятие выговора', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья'], edit: true },
   allUsers:    { title: 'Весь список',          roles: ROLES.map(r => r.name),                                 edit: true },
   helpDesk:    { title: 'Помощь модерации',     roles: FULL_ACCESS,                                            edit: true },
   logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false }
@@ -131,6 +133,7 @@ const NAV_ICONS = {
   admins:     '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
   chat:       '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   accessReq:  '<path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/>',
+  strikeTasks:'<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>',
   allUsers:   '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>',
   helpDesk:   '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .3c0 1.5-2.5 2-2.5 3.5"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/>',
   logs:       '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>'
@@ -140,7 +143,12 @@ const WEEK_DAYS = ['Понедельник','Вторник','Среда','Че�
 const CHECK_STATUSES = ['Запланирована','Проведяется','Проведена','Отменена'];
 
 /* ============================  СЛОЙ ХРАНЕНИЯ  ============================ */
-const DB_ARRAY_KEYS = ['accessRequests', 'helpRequests', 'lawsuits', 'checks', 'orgQuestions', 'judges', 'insp', 'admins', 'chatTickets', 'logs'];
+const CLOUD_KEYS = Object.freeze({
+  accessRequests: 'accessRequests',
+  strikeTasks: 'strikeTasks'
+});
+const CLOUD_ROOT_URL = 'https://arizona-gos-portal-default-rtdb.firebaseio.com/portalData';
+const DB_ARRAY_KEYS = [...Object.values(CLOUD_KEYS), 'helpRequests', 'lawsuits', 'checks', 'orgQuestions', 'judges', 'insp', 'admins', 'chatTickets', 'logs'];
 function writeLocalData(key, value) {
   try {
     localStorage.setItem(DB_CONFIG.storagePrefix + key, JSON.stringify(value));
@@ -184,6 +192,7 @@ const SEED = {
       passwordSalt: '41e2671d89a93a0edc188d3ddf2be19d',
       passwordHash: '5b47b54625d535615c2b489aa2a0183394332d1b1a0e08cad6fd93f8085d7328' }
   ],
+  strikeTasks: [],
   helpRequests: [
     { id: 1, nick: 'Ivan_Test', message: 'Не могу войти — пишет, что заявка на рассмотрении уже сутки.', status: 'open', time: Date.now() - 5400e3, reply: '' }
   ],
@@ -928,13 +937,19 @@ function updateNavBadges() {
   if (!state.user) return;
   const reqList = DB.get('accessRequests', []);
   const helpList = DB.get('helpRequests', []);
+  const strikeTasks = DB.get(CLOUD_KEYS.strikeTasks, []);
   const pendingCount = (Array.isArray(reqList) ? reqList : []).filter(r => r && r.status === 'pending').length;
   const helpCount = (Array.isArray(helpList) ? helpList : []).filter(h => h && h.status === 'open').length;
+  const strikeTaskCount = (Array.isArray(strikeTasks) ? strikeTasks : []).filter(task =>
+    task && (task.status === 'На рассмотрении' ||
+      (task.status === 'Выполняется' && task.proofReviewStatus === 'pending'))
+  ).length;
   document.querySelectorAll('.nav-item').forEach(el => {
     el.querySelector('.nav-badge')?.remove();
     let count = 0;
     if (el.dataset.key === 'accessReq' && hasAccess('accessReq')) count = pendingCount;
     if (el.dataset.key === 'helpDesk' && hasAccess('helpDesk')) count = helpCount;
+    if (el.dataset.key === 'strikeTasks' && hasFullAccess()) count = strikeTaskCount;
     if (count > 0) el.insertAdjacentHTML('beforeend', '<span class="nav-badge">' + count + '</span>');
   });
 }
@@ -960,7 +975,8 @@ function render() {
   const renderers = {
     lawsuits: renderLawsuits, checks: renderChecks, orgQuestions: renderOrgQuestions, judges: renderStaff,
     insp: renderStaff, admins: renderStaff, chat: renderChat,
-    accessReq: renderAccessRequests, allUsers: renderAllUsers, helpDesk: renderHelpDesk, logs: renderLogs
+    accessReq: renderAccessRequests, strikeTasks: renderStrikeTasks,
+    allUsers: renderAllUsers, helpDesk: renderHelpDesk, logs: renderLogs
   };
   if (section === 'dashboard') renderDashboard(content);
   else (renderers[section] || renderDashboard)(content, section);
@@ -1809,6 +1825,302 @@ async function setReqStatus(id, status, root, role) {
   updateNavBadges();
 }
 
+/* ==================== ЗАПРОСЫ ЗАДАНИЙ НА СНЯТИЕ ВЫГОВОРА ==================== */
+const STRIKE_TASK_STATUSES = ['На рассмотрении', 'Выполняется', 'Выполнено'];
+
+function normalizeEvidenceUrl(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  try {
+    const url = new URL(text);
+    return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function newStrikeTaskId() {
+  const unique = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : Math.random().toString(36).slice(2);
+  return 'strike_' + Date.now().toString(36) + '_' + unique;
+}
+
+async function persistStrikeTask(id, updates) {
+  const task = DB.get(CLOUD_KEYS.strikeTasks, [])
+    .find(item => item && String(item.id) === String(id));
+  if (!task) {
+    toast('Запрос задания не найден', 'err');
+    return null;
+  }
+  const saved = await STRIKE_TASKS_SYNC.update(id, updates);
+  if (!saved) return null;
+  const latest = DB.get(CLOUD_KEYS.strikeTasks, []);
+  const target = latest.find(item => item && String(item.id) === String(id));
+  if (!target) {
+    toast('Запрос был удалён до сохранения изменений.', 'err');
+    return null;
+  }
+  Object.assign(target, updates);
+  DB.set(CLOUD_KEYS.strikeTasks, latest);
+  return target;
+}
+
+function removeOneStrikeFromStaff(nick) {
+  const normalizedNick = String(nick || '').toLowerCase();
+  for (const section of ['judges', 'admins']) {
+    const people = DB.get(section, []);
+    const person = people.find(item =>
+      item && typeof item.nick === 'string' &&
+      item.nick.toLowerCase() === normalizedNick &&
+      Number(item.strikes) > 0
+    );
+    if (!person) continue;
+    const previous = Math.max(0, Math.floor(Number(person.strikes) || 0));
+    person.strikes = Math.max(0, previous - 1);
+    DB.set(section, people);
+    return { section, previous, remaining: person.strikes };
+  }
+  return null;
+}
+
+function renderStrikeTasks(root) {
+  if (!hasAccess('strikeTasks')) return;
+  const isFollower = hasFullAccess();
+  const currentNick = state.user.nick.toLowerCase();
+  const storedTasks = DB.get(CLOUD_KEYS.strikeTasks, []);
+  const ownTasks = (Array.isArray(storedTasks) ? storedTasks : [])
+    .filter(task => task && typeof task.authorNick === 'string' &&
+      (isFollower || task.authorNick.toLowerCase() === currentNick))
+    .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+  const selectedStatus = isFollower ? (root.querySelector('#strikeTaskFilter')?.value || 'Все') : 'Все';
+  const tasks = selectedStatus === 'Все' ? ownTasks : ownTasks.filter(task => task.status === selectedStatus);
+  const statusStyles = {
+    'На рассмотрении': 'background:rgba(250,190,60,.14);border:1px solid rgba(250,190,60,.35);color:#f5c451',
+    'Выполняется': 'background:rgba(80,150,255,.14);border:1px solid rgba(80,150,255,.35);color:#80b5ff',
+    'Выполнено': 'background:rgba(45,212,167,.12);border:1px solid rgba(45,212,167,.3);color:var(--ok)'
+  };
+  const statusHtml = status => '<span class="status-pill" style="' +
+    (statusStyles[status] || statusStyles['На рассмотрении']) + '">' + escapeHTML(status) + '</span>';
+
+  root.innerHTML =
+    '<div class="page-head"><h2>' + escapeHTML(SECTION_ACCESS.strikeTasks.title) + '</h2>' +
+      '<p>Запросите задание для снятия одного выговора и отправьте доказательства выполнения.</p></div>' +
+    '<form id="strikeTaskCreateForm" class="panel glass" style="margin-bottom:14px">' +
+      '<h3 style="margin-bottom:10px">Новый запрос</h3>' +
+      '<label style="font-size:12px;color:var(--muted)">Причина запроса</label>' +
+      '<textarea id="strikeTaskReason" maxlength="1000" placeholder="Опишите причину снятия выговора..." required></textarea>' +
+      '<label style="font-size:12px;color:var(--muted)">Текущее количество выговоров</label>' +
+      '<input type="number" id="strikeTaskCurrentStrikes" min="1" max="3" step="1" value="1" required>' +
+      '<label style="font-size:12px;color:var(--muted)">Комментарий</label>' +
+      '<textarea id="strikeTaskComment" maxlength="1000" placeholder="Дополнительный комментарий..." required></textarea>' +
+      '<button type="submit" class="btn btn-primary">Отправить запрос</button>' +
+    '</form>' +
+    (isFollower ? '<div class="ls-toolbar glass" style="margin-bottom:14px">' +
+      '<label style="font-size:12px;color:var(--muted)">Фильтр статуса</label>' +
+      '<select id="strikeTaskFilter">' +
+        ['Все', ...STRIKE_TASK_STATUSES].map(status =>
+          '<option value="' + escapeHTML(status) + '"' + (status === selectedStatus ? ' selected' : '') + '>' + escapeHTML(status) + '</option>'
+        ).join('') +
+      '</select></div>' : '') +
+    (tasks.length ? tasks.map(task => {
+      const status = STRIKE_TASK_STATUSES.includes(task.status) ? task.status : 'На рассмотрении';
+      const proofUrl = normalizeEvidenceUrl(task.proof);
+      const proofReviewPending = task.status === 'Выполняется' && task.proofReviewStatus === 'pending';
+      const canSubmitProof = task.status === 'Выполняется' &&
+        task.authorNick.toLowerCase() === currentNick && task.proofReviewStatus !== 'pending';
+      let controls = '';
+      if (isFollower && task.status === 'На рассмотрении') {
+        controls = '<form class="strike-issue-form" style="margin-top:12px">' +
+          '<label style="font-size:12px;color:var(--muted)">Текст задания</label>' +
+          '<textarea class="strike-task-text" maxlength="2000" placeholder="Введите задание..." required></textarea>' +
+          '<button type="submit" class="btn btn-primary btn-sm">Выдать задание</button></form>';
+      } else if (isFollower && proofReviewPending) {
+        controls = '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
+          '<button type="button" class="btn btn-ok btn-sm strike-approve-proof">Подтвердить выполнение</button>' +
+          '<button type="button" class="btn btn-danger btn-sm strike-reject-proof">Отклонить доказательства</button></div>';
+      } else if (canSubmitProof) {
+        controls = '<form class="strike-proof-form" style="margin-top:12px">' +
+          '<label style="font-size:12px;color:var(--muted)">Ссылка на доказательства</label>' +
+          '<input type="url" class="strike-proof-url" maxlength="1000" placeholder="https://..." required>' +
+          '<button type="submit" class="btn btn-primary btn-sm">Отправить доказательства</button></form>';
+      } else if (task.status === 'Выполнено' && isFollower) {
+        controls = '<button type="button" class="btn btn-danger btn-sm strike-delete-task" style="margin-top:12px">Удалить закрытый запрос</button>';
+      }
+      return '<article class="panel glass strike-task-card" data-id="' + escapeHTML(task.id) + '" style="margin-bottom:12px">' +
+        '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">' +
+          '<b style="font-family:Montserrat">' + escapeHTML(task.authorNick || 'Неизвестный пользователь') + '</b>' +
+          '<span class="muted">' + escapeHTML(task.authorRole || '') + '</span>' +
+          statusHtml(status) +
+          '<span class="muted" style="margin-left:auto;font-size:12px">' +
+            escapeHTML(task.createdAt ? new Date(task.createdAt).toLocaleString('ru-RU') : '—') + '</span></div>' +
+        '<p><b>Причина:</b> ' + escapeHTML(task.reason || '') + '</p>' +
+        '<p><b>Текущие выговоры:</b> ' + escapeHTML(task.currentStrikes) + '/3</p>' +
+        '<p><b>Комментарий:</b> ' + escapeHTML(task.comment || '—') + '</p>' +
+        (task.task ? '<div style="margin-top:10px"><b>Задание:</b><p style="white-space:pre-wrap">' + escapeHTML(task.task) + '</p></div>' : '') +
+        (proofUrl ? '<p style="margin-top:8px"><b>Доказательства:</b> <a href="' + escapeHTML(proofUrl) + '" target="_blank" rel="noopener noreferrer">Открыть ссылку</a></p>' : '') +
+        (proofReviewPending ? '<p class="muted" style="margin-top:6px">Доказательства ожидают проверки.</p>' : '') +
+        (task.proofReviewStatus === 'rejected' && task.reviewComment
+          ? '<p style="margin-top:8px;color:#ff9aa8"><b>Комментарий следящего:</b> ' + escapeHTML(task.reviewComment) + '</p>' : '') +
+        controls + '</article>';
+    }).join('') : '<div class="panel glass empty-state">Запросов нет</div>');
+
+  root.querySelector('#strikeTaskFilter')?.addEventListener('change', () => renderStrikeTasks(root));
+  root.querySelector('#strikeTaskCreateForm')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!hasAccess('strikeTasks') || !state.user) return;
+    const reason = clip(root.querySelector('#strikeTaskReason').value.trim(), 1000);
+    const currentStrikes = Number(root.querySelector('#strikeTaskCurrentStrikes').value);
+    const comment = clip(root.querySelector('#strikeTaskComment').value.trim(), 1000);
+    if (!reason || !comment) return toast('Укажите причину и комментарий.', 'err');
+    if (!Number.isInteger(currentStrikes) || currentStrikes < 1 || currentStrikes > 3) {
+      return toast('Количество выговоров должно быть от 1 до 3.', 'err');
+    }
+    if (!checkCooldown('strikeTask_' + state.user.nick.toLowerCase())) return;
+    const now = Date.now();
+    const task = {
+      id: newStrikeTaskId(),
+      authorNick: state.user.nick,
+      authorRole: state.user.role,
+      reason,
+      currentStrikes,
+      comment,
+      status: 'На рассмотрении',
+      task: '',
+      proof: '',
+      proofReviewStatus: '',
+      createdAt: now,
+      updatedAt: now
+    };
+    if (!await STRIKE_TASKS_SYNC.create(task)) {
+      localStorage.removeItem('gosPortal_cooldown_strikeTask_' + task.authorNick.toLowerCase());
+      return;
+    }
+    const latest = DB.get(CLOUD_KEYS.strikeTasks, []);
+    if (!latest.some(item => item && String(item.id) === String(task.id))) latest.push(task);
+    DB.set(CLOUD_KEYS.strikeTasks, latest);
+    logAction('Создал запрос задания на снятие выговора: ' + task.authorNick);
+    toast('Запрос отправлен на рассмотрение.', 'ok');
+    renderStrikeTasks(root);
+    updateNavBadges();
+  });
+
+  root.querySelectorAll('.strike-task-card').forEach(card => {
+    const id = card.dataset.id;
+    card.querySelector('.strike-issue-form')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!hasFullAccess()) return;
+      const taskText = clip(card.querySelector('.strike-task-text').value.trim(), 2000);
+      if (!taskText) return toast('Введите текст задания.', 'err');
+      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      if (!current || current.status !== 'На рассмотрении') return toast('Этот запрос уже изменён.', 'err');
+      const now = Date.now();
+      const saved = await persistStrikeTask(id, {
+        task: taskText,
+        status: 'Выполняется',
+        assignedBy: state.user.nick,
+        assignedAt: now,
+        updatedAt: now
+      });
+      if (!saved) return;
+      logAction('Выдал задание по запросу на снятие выговора: ' + saved.authorNick);
+      toast('Задание выдано.', 'ok');
+      renderStrikeTasks(root);
+      updateNavBadges();
+    });
+
+    card.querySelector('.strike-proof-form')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!hasAccess('strikeTasks')) return;
+      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      if (!current || current.status !== 'Выполняется' ||
+          current.authorNick.toLowerCase() !== state.user.nick.toLowerCase() ||
+          current.proofReviewStatus === 'pending') return toast('Нельзя отправить доказательства для этого запроса.', 'err');
+      const proof = normalizeEvidenceUrl(card.querySelector('.strike-proof-url').value);
+      if (!proof) return toast('Укажите действительную ссылку с префиксом http:// или https://.', 'err');
+      const now = Date.now();
+      const saved = await persistStrikeTask(id, {
+        proof,
+        proofReviewStatus: 'pending',
+        proofSubmittedAt: now,
+        reviewComment: '',
+        updatedAt: now
+      });
+      if (!saved) return;
+      logAction('Отправил доказательства задания на проверку: ' + saved.authorNick);
+      toast('Доказательства отправлены следящим на проверку.', 'ok');
+      renderStrikeTasks(root);
+      updateNavBadges();
+    });
+
+    card.querySelector('.strike-approve-proof')?.addEventListener('click', async () => {
+      if (!hasFullAccess()) return;
+      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      if (!current || current.status !== 'Выполняется' || current.proofReviewStatus !== 'pending') {
+        return toast('Доказательства уже обработаны.', 'err');
+      }
+      const now = Date.now();
+      const saved = await persistStrikeTask(id, {
+        status: 'Выполнено',
+        proofReviewStatus: 'approved',
+        proofReviewedAt: now,
+        reviewedBy: state.user.nick,
+        updatedAt: now
+      });
+      if (!saved) return;
+      const deduction = removeOneStrikeFromStaff(saved.authorNick);
+      if (deduction) {
+        logAction('Снял один выговор у ' + saved.authorNick + ' (' + deduction.section + '): ' +
+          deduction.previous + ' → ' + deduction.remaining);
+      } else {
+        logAction('Подтвердил выполнение задания по запросу ' + saved.authorNick + '; сотрудник не найден в списках Судей/Администрации');
+      }
+      toast(deduction
+        ? 'Выполнение подтверждено, один выговор снят.'
+        : 'Выполнение подтверждено; запись сотрудника с выговорами в списках не найдена.', deduction ? 'ok' : 'info');
+      renderStrikeTasks(root);
+      updateNavBadges();
+    });
+
+    card.querySelector('.strike-reject-proof')?.addEventListener('click', async () => {
+      if (!hasFullAccess()) return;
+      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      if (!current || current.status !== 'Выполняется' || current.proofReviewStatus !== 'pending') {
+        return toast('Доказательства уже обработаны.', 'err');
+      }
+      const reviewComment = clip(prompt('Комментарий с причиной отклонения:') || '', 1000).trim();
+      if (!reviewComment) return toast('Укажите комментарий для доработки доказательств.', 'err');
+      const now = Date.now();
+      const saved = await persistStrikeTask(id, {
+        proofReviewStatus: 'rejected',
+        reviewComment,
+        proofReviewedAt: now,
+        reviewedBy: state.user.nick,
+        updatedAt: now
+      });
+      if (!saved) return;
+      logAction('Отклонил доказательства ' + saved.authorNick + ' и вернул задание на доработку');
+      toast('Доказательства отклонены; игрок может отправить новую ссылку.', 'info');
+      renderStrikeTasks(root);
+      updateNavBadges();
+    });
+
+    card.querySelector('.strike-delete-task')?.addEventListener('click', async () => {
+      if (!hasFullAccess()) return;
+      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      if (!current || current.status !== 'Выполнено') return toast('Удалять можно только закрытые запросы.', 'err');
+      if (!confirm('Удалить закрытый запрос ' + current.authorNick + '?')) return;
+      if (!await STRIKE_TASKS_SYNC.deleteTask(id)) return;
+      DB.set(CLOUD_KEYS.strikeTasks, DB.get(CLOUD_KEYS.strikeTasks, [])
+        .filter(item => String(item.id) !== String(id)));
+      logAction('Удалил закрытый запрос на снятие выговора: ' + current.authorNick);
+      toast('Запрос удалён.', 'ok');
+      renderStrikeTasks(root);
+      updateNavBadges();
+    });
+  });
+}
+
 /* ============================  ВЕСЬ СПИСОК ПОЛЬЗОВАТЕЛЕЙ  ============================ */
 function roleGroupInfo(role) {
   const info = ROLES.find(r => r.name === role);
@@ -2402,9 +2714,131 @@ function newTicketModal() {
   });
 }
 
+/* === СИНХРОНИЗАЦИЯ ЗАПРОСОВ ЗАДАНИЙ С FIREBASE === */
+const STRIKE_TASKS_SYNC = (() => {
+  const TASKS_URL = CLOUD_ROOT_URL + '/' + CLOUD_KEYS.strikeTasks;
+  const POLL_INTERVAL_MS = 3000;
+  const UPDATE_FIELDS = [
+    'task', 'status', 'assignedBy', 'assignedAt', 'updatedAt', 'proof',
+    'proofReviewStatus', 'proofSubmittedAt', 'reviewComment', 'proofReviewedAt', 'reviewedBy'
+  ];
+  let pollTimer = null;
+  let isPolling = false;
+
+  async function create(task) {
+    try {
+      const res = await fetch(TASKS_URL + '/' + encodeURIComponent(String(task.id)) + '.json', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(task)
+      });
+      if (!res.ok) {
+        console.error('[Firebase] Ошибка отправки запроса задания: HTTP ' + res.status);
+        toast('Не удалось отправить запрос задания в Firebase.', 'err');
+        return false;
+      }
+      return true;
+    } catch (e) {
+      console.error('[Firebase] Ошибка сети при отправке запроса задания:', e);
+      toast('Не удалось связаться с Firebase. Запрос не сохранён.', 'err');
+      return false;
+    }
+  }
+
+  async function update(id, values) {
+    const updates = {};
+    UPDATE_FIELDS.forEach(key => {
+      if (Object.prototype.hasOwnProperty.call(values, key)) updates[key] = values[key];
+    });
+    if (!Object.keys(updates).length) return false;
+    try {
+      const res = await fetch(TASKS_URL + '/' + encodeURIComponent(String(id)) + '.json', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates)
+      });
+      if (!res.ok) {
+        console.error('[Firebase] Ошибка изменения запроса задания: HTTP ' + res.status);
+        toast('Не удалось сохранить изменения запроса в Firebase.', 'err');
+        return false;
+      }
+      return true;
+    } catch (e) {
+      console.error('[Firebase] Ошибка сети при изменении запроса задания:', e);
+      toast('Не удалось связаться с Firebase. Изменения не сохранены.', 'err');
+      return false;
+    }
+  }
+
+  async function deleteTask(id) {
+    try {
+      const res = await fetch(TASKS_URL + '/' + encodeURIComponent(String(id)) + '.json', { method: 'DELETE' });
+      if (!res.ok) {
+        console.error('[Firebase] Ошибка удаления закрытого запроса: HTTP ' + res.status);
+        toast('Не удалось удалить запрос из Firebase.', 'err');
+        return false;
+      }
+      return true;
+    } catch (e) {
+      console.error('[Firebase] Ошибка сети при удалении запроса задания:', e);
+      toast('Не удалось связаться с Firebase. Запрос не удалён.', 'err');
+      return false;
+    }
+  }
+
+  async function pull() {
+    if (isPolling) return;
+    isPolling = true;
+    try {
+      const res = await fetch(TASKS_URL + '.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) {
+        console.error('[Firebase] Ошибка получения запросов заданий: HTTP ' + res.status);
+        return;
+      }
+      const data = await res.json();
+      let tasks;
+      if (Array.isArray(data)) {
+        tasks = data.filter(task => task && typeof task === 'object');
+      } else if (data === null) {
+        tasks = [];
+      } else if (data && typeof data === 'object') {
+        tasks = Object.entries(data)
+          .filter(([, task]) => task && typeof task === 'object')
+          .map(([id, task]) => ({ ...task, id: task.id === undefined ? id : task.id }));
+      } else {
+        console.error('[Firebase] Некорректный формат данных strikeTasks.');
+        return;
+      }
+      const before = JSON.stringify(DB.get(CLOUD_KEYS.strikeTasks, []));
+      DB.set(CLOUD_KEYS.strikeTasks, tasks);
+      const after = JSON.stringify(DB.get(CLOUD_KEYS.strikeTasks, []));
+      if (before !== after) {
+        updateNavBadges();
+        if (state.user && state.currentSection === 'strikeTasks') {
+          const active = document.activeElement;
+          const isTyping = Boolean(active && active.matches && active.matches('input, textarea'));
+          if (!isTyping) render();
+        }
+      }
+    } catch (e) {
+      console.error('[Firebase] Ошибка сети при получении запросов заданий:', e);
+    } finally {
+      isPolling = false;
+    }
+  }
+
+  function start() {
+    if (pollTimer !== null) return;
+    pull();
+    pollTimer = setInterval(pull, POLL_INTERVAL_MS);
+  }
+
+  return { create, update, deleteTask, pull, start };
+})();
+
 /* === ЕДИНЫЙ МОДУЛЬ СИНХРОНИЗАЦИИ ЗАЯВОК НА ДОСТУП С FIREBASE === */
 const REQUESTS_SYNC = (() => {
-  const REQUESTS_URL = 'https://arizona-gos-portal-default-rtdb.firebaseio.com/portalData/accessRequests';
+  const REQUESTS_URL = CLOUD_ROOT_URL + '/' + CLOUD_KEYS.accessRequests;
   const POLL_INTERVAL_MS = 3000;
   let pollTimer = null;
   let isPolling = false;
@@ -2580,4 +3014,5 @@ $('#burger').addEventListener('click', () => {
 getRArrowConfig();
 initAuthScreen();
 REQUESTS_SYNC.start();
+STRIKE_TASKS_SYNC.start();
 
