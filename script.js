@@ -1820,18 +1820,10 @@ function newTicketModal() {
   });
 }
 
-/* ============================  СТАРТ  ============================ */
-$('#logoutBtn').addEventListener('click', logout);
-$('#burger').addEventListener('click', () => {
-  $('#sidebar').classList.toggle('open');
-  $('#burger').classList.toggle('open');
-});
-initAuthScreen();
-/* === ПРИНУДИТЕЛЬНАЯ СИНХРОНИЗАЦИЯ С FIREBASE === */
-(function initDirectFirebaseSync() {
+/* === МГНОВЕННАЯ СИНХРОНИЗАЦИЯ С FIREBASE V2 === */
+(function initDirectFirebaseSyncV2() {
   if (!DB_CONFIG?.firebase?.enabled || !CLOUD_DATA_URL) return;
-  let pushTimer = null;
-  let lastCloudJson = '';
+  let isPushing = false;
 
   function buildPayload() {
     const payload = {};
@@ -1843,19 +1835,19 @@ initAuthScreen();
   }
 
   async function pushToFirebase() {
+    isPushing = true;
     try {
       const payload = buildPayload();
-      const bodyStr = JSON.stringify(payload);
-      if (bodyStr === lastCloudJson) return;
       const res = await fetch(CLOUD_DATA_URL, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: bodyStr
+        body: JSON.stringify(payload)
       });
-      if (res.ok) lastCloudJson = bodyStr;
-      else console.error('Firebase PUT error:', res.status);
+      if (!res.ok) console.error('Firebase PUT error:', res.status);
     } catch (e) {
       console.error('Firebase PUT failed:', e);
+    } finally {
+      setTimeout(() => { isPushing = false; }, 1000);
     }
   }
 
@@ -1863,23 +1855,20 @@ initAuthScreen();
   DB.set = function(key, value) {
     origSet(key, value);
     if (CLOUD_KEYS.includes(key)) {
-      clearTimeout(pushTimer);
-      pushTimer = setTimeout(pushToFirebase, 300);
+      pushToFirebase();
     }
   };
 
   async function pullFromFirebase() {
+    if (isPushing) return;
     try {
-      const res = await fetch(CLOUD_DATA_URL);
+      const res = await fetch(CLOUD_DATA_URL + '?t=' + Date.now());
       if (!res.ok) return;
       const data = await res.json();
       if (!data || typeof data !== 'object') {
         await pushToFirebase();
         return;
       }
-      const incomingStr = JSON.stringify(data);
-      if (incomingStr === lastCloudJson) return;
-      lastCloudJson = incomingStr;
       let changed = false;
       for (const k of CLOUD_KEYS) {
         if (data[k] !== undefined && JSON.stringify(DB.get(k, null)) !== JSON.stringify(data[k])) {
@@ -1896,6 +1885,6 @@ initAuthScreen();
   }
 
   pullFromFirebase();
-  setInterval(pullFromFirebase, 5000);
+  setInterval(pullFromFirebase, 4000);
 })();
 
