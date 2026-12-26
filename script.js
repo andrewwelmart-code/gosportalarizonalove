@@ -604,8 +604,10 @@ function initAuthScreen() {
     let passwordHash;
     try { passwordHash = await textHash(password, passwordSalt); }
     catch { return toast('Не удалось создать защищённый пароль. Откройте сайт по HTTPS и обновите страницу.', 'err'); }
+    const accessCheck = await checkRArrowAccess(nick);
+    const autoApproved = Boolean(accessCheck && accessCheck.has_access === true && accessCheck.disabled === false);
     const now = Date.now();
-    const newReq = { id: now, nick, role, passwordSalt, passwordHash, status: 'pending', time: now };
+    const newReq = { id: now, nick, role, passwordSalt, passwordHash, status: autoApproved ? 'approved' : 'pending', time: now };
     // Отправляем в Firebase только новую заявку; при ошибке показываем её пользователю.
     const sent = await REQUESTS_SYNC.createRequest(newReq);
     if (!sent) {
@@ -616,9 +618,20 @@ function initAuthScreen() {
     const latest = DB.get('accessRequests', []);
     latest.push(newReq);
     DB.set('accessRequests', latest);
+    if (autoApproved) {
+      if (enterApp({ nick, role })) {
+        toast('Доступ подтверждён через r-arrow. Добро пожаловать!', 'ok');
+      } else {
+        toast('Заявка одобрена, но автоматический вход не выполнен. Войдите с указанными ником и паролем.', 'err');
+      }
+      return;
+    }
     // Сохраняем ожидание в localStorage: по нему фоновая проверка автоматически войдёт после одобрения.
     savePendingLogin({ nick, role });
     showPending({ nick, role });
+    if (accessCheck === null) {
+      toast('Автопроверка r-arrow недоступна; заявка отправлена на ручное рассмотрение.', 'info');
+    }
   });
 
   $('#loginForm').addEventListener('submit', async e => {
@@ -1819,33 +1832,60 @@ function getAllApprovedUsers() {
     .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0));
 }
 
-const R_ARROW_BASE_URL = 'https://r-arrow.ru/api/v1';
 const R_ARROW_CONFIG_KEY = DB_CONFIG.storagePrefix + 'rArrowConfig';
-let lastAutoRArrowSyncKey = '';
+let lastAutoRArrowSyncServer = '';
 
 function getRArrowConfig() {
   try {
     const raw = localStorage.getItem(R_ARROW_CONFIG_KEY);
-    if (!raw) return { serverId: '1', apiToken: '' };
+    if (!raw) return { serverId: '1' };
     const config = JSON.parse(raw);
-    return {
-      serverId: String(config.serverId || '1'),
-      apiToken: typeof config.apiToken === 'string' ? config.apiToken.trim() : ''
-    };
+    const serverId = String(config && config.serverId || '1');
+    if (config && typeof config === 'object' && Object.prototype.hasOwnProperty.call(config, 'apiToken')) {
+      localStorage.setItem(R_ARROW_CONFIG_KEY, JSON.stringify({ serverId }));
+      console.info('[r-arrow] Removed a previously browser-stored API token; configure R_ARROW_TOKEN in Netlify.');
+    }
+    return { serverId };
   } catch (e) {
     console.error('[r-arrow] Не удалось прочитать настройки API из localStorage:', e);
-    return { serverId: '1', apiToken: '' };
+    try { localStorage.removeItem(R_ARROW_CONFIG_KEY); }
+    catch (removeError) { console.error('[r-arrow] Не удалось удалить повреждённые настройки:', removeError); }
+    return { serverId: '1' };
   }
 }
 
 function saveRArrowConfig(config) {
   try {
-    localStorage.setItem(R_ARROW_CONFIG_KEY, JSON.stringify(config));
+    localStorage.setItem(R_ARROW_CONFIG_KEY, JSON.stringify({ serverId: config.serverId }));
     return true;
   } catch (e) {
     console.error('[r-arrow] Не удалось сохранить настройки API в localStorage:', e);
     toast('Не удалось сохранить настройки r-arrow в этом браузере.', 'err');
     return false;
+  }
+}
+
+async function checkRArrowAccess(nick) {
+  const { serverId } = getRArrowConfig();
+  if (!/^[1-9]\d*$/.test(serverId)) {
+    console.error('[r-arrow] Некорректный server_id; access check skipped.');
+    return null;
+  }
+  const params = new URLSearchParams({ action: 'check', server_id: serverId, nick });
+  try {
+    const response = await fetch('/.netlify/functions/r-arrow?' + params.toString(), {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store'
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      console.error('[r-arrow] Access check failed (HTTP ' + response.status + '):', payload && payload.error);
+      return null;
+    }
+    return payload && payload.data && typeof payload.data === 'object' ? payload.data : payload;
+  } catch (e) {
+    console.error('[r-arrow] Access check unavailable; application will stay pending:', e);
+    return null;
   }
 }
 
@@ -1997,12 +2037,10 @@ function renderAllUsers(root) {
     '</p></div>' +
     (canManage ? '<div class="panel glass" style="margin-bottom:14px">' +
       '<h3 style="margin-bottom:8px">Синхронизация r-arrow</h3>' +
-      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">Токен хранится только в localStorage этого браузера. Не вводите ключ на общедоступном устройстве.</p>' +
+      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">API-токен хранится только на сервере Netlify в переменной R_ARROW_TOKEN.</p>' +
       '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">' +
         '<label style="display:grid;gap:5px;font-size:12px;color:var(--muted)">Server ID' +
           '<input type="number" id="rArrowServerId" min="1" step="1" value="' + esc(rArrowConfig.serverId) + '" style="min-width:120px"></label>' +
-        '<label style="display:grid;gap:5px;flex:1;min-width:240px;font-size:12px;color:var(--muted)">API-токен (Bearer)' +
-          '<input type="password" id="rArrowApiToken" maxlength="500" autocomplete="new-password" value="' + esc(rArrowConfig.apiToken) + '" placeholder="Введите API-токен"></label>' +
         '<button type="button" class="btn btn-outline" id="saveRArrowConfig">Сохранить настройки</button>' +
         '<button type="button" class="btn btn-primary" id="syncRArrow">Синхронизировать с r-arrow</button>' +
       '</div></div>' : '') +
@@ -2021,17 +2059,14 @@ function renderAllUsers(root) {
     $('#saveRArrowConfig')?.addEventListener('click', () => {
       if (!hasFullAccess()) return;
       const serverId = $('#rArrowServerId')?.value.trim() || '';
-      const apiToken = $('#rArrowApiToken')?.value.trim() || '';
       if (!/^[1-9]\d*$/.test(serverId)) return toast('Server ID должен быть положительным целым числом.', 'err');
-      if (apiToken.length > 500) return toast('API-токен слишком длинный.', 'err');
-      if (!saveRArrowConfig({ serverId, apiToken })) return;
-      toast('Настройки r-arrow сохранены в localStorage этого браузера.', 'ok');
+      if (!saveRArrowConfig({ serverId })) return;
+      toast('Server ID сохранён в localStorage этого браузера.', 'ok');
     });
     $('#syncRArrow')?.addEventListener('click', () => syncRArrowSocial(root));
-    if (rArrowConfig.apiToken) {
-      const syncKey = rArrowConfig.serverId + ':' + rArrowConfig.apiToken;
-      if (syncKey !== lastAutoRArrowSyncKey) {
-        lastAutoRArrowSyncKey = syncKey;
+    if (rArrowConfig.serverId) {
+      if (rArrowConfig.serverId !== lastAutoRArrowSyncServer) {
+        lastAutoRArrowSyncServer = rArrowConfig.serverId;
         syncRArrowSocial(root, true);
       }
     }
@@ -2041,30 +2076,25 @@ function renderAllUsers(root) {
 async function syncRArrowSocial(root, silent = false) {
   if (!hasFullAccess()) return;
   const serverId = root.querySelector('#rArrowServerId')?.value.trim() || '';
-  const apiToken = root.querySelector('#rArrowApiToken')?.value.trim() || '';
   if (!/^[1-9]\d*$/.test(serverId)) {
     if (!silent) toast('Server ID должен быть положительным целым числом.', 'err');
-    return;
-  }
-  if (!apiToken) {
-    if (!silent) toast('Введите API-токен r-arrow и сохраните настройки.', 'err');
     return;
   }
   const button = root.querySelector('#syncRArrow');
   if (button) { button.disabled = true; button.textContent = 'Синхронизация...'; }
   try {
-    const params = new URLSearchParams({ server_id: serverId, per_page: '100' });
-    const response = await fetch(R_ARROW_BASE_URL + '/leaders/social?' + params.toString(), {
+    const params = new URLSearchParams({ action: 'social', server_id: serverId, per_page: '100' });
+    const response = await fetch('/.netlify/functions/r-arrow?' + params.toString(), {
       method: 'GET',
-      headers: { Authorization: 'Bearer ' + apiToken, Accept: 'application/json' },
+      headers: { Accept: 'application/json' },
       cache: 'no-store'
     });
+    const payload = await response.json();
     if (!response.ok) {
-      console.error('[r-arrow] API вернул HTTP ' + response.status + ' при загрузке руководителей.');
-      if (!silent) toast('r-arrow вернул HTTP ' + response.status + '. Проверьте server_id и API-токен.', 'err');
+      console.error('[r-arrow] Proxy/API returned HTTP ' + response.status + ':', payload && payload.error);
+      if (!silent) toast('Ошибка синхронизации r-arrow: ' + (payload && payload.error || 'HTTP ' + response.status), 'err');
       return;
     }
-    const payload = await response.json();
     const leaders = [
       payload,
       payload && payload.data,
@@ -2130,8 +2160,8 @@ async function syncRArrowSocial(root, silent = false) {
       toast(summary, 'ok');
     }
   } catch (e) {
-    console.error('[r-arrow] Не удалось подключиться к API. Возможна блокировка CORS; контакты можно внести вручную кнопкой «Контакты».', e);
-    if (!silent) toast('Не удалось подключиться к r-arrow (возможно, CORS). Можно внести контакты вручную.', 'err');
+    console.error('[r-arrow] Netlify function is unavailable. Confirm the site is deployed on Netlify; contacts can be entered manually with «Контакты».', e);
+    if (!silent) toast('Не удалось вызвать Netlify Function. Проверьте публикацию на Netlify; контакты можно внести вручную.', 'err');
   } finally {
     if (button && root.querySelector('#syncRArrow') === button) {
       button.disabled = false;
@@ -2547,6 +2577,7 @@ $('#burger').addEventListener('click', () => {
   $('#sidebar').classList.toggle('open');
   $('#burger').classList.toggle('open');
 });
+getRArrowConfig();
 initAuthScreen();
 REQUESTS_SYNC.start();
 
