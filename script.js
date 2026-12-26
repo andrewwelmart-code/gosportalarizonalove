@@ -1,26 +1,15 @@
 /* ============================================================================
    ГОС ПОРТАЛ — Arizona RP | script.js
    ============================================================================
-   ХРАНЕНИЕ ДАННЫХ (localStorage)
-   Все данные (заявки, справочники, графики, чат) хранятся в localStorage
-   браузера — они сохраняются при обновлении страницы, но видны только
-   на вашем компьютере/браузере.
-
-   КАК СДЕЛАТЬ САЙТ ОБЩИМ ДЛЯ ВСЕХ ИГРОКОВ ПО ССЫЛКЕ (Google Firebase):
-   1. Зайдите на https://console.firebase.google.com и создайте бесплатный
-      проект (кнопка "Add project").
-   2. В проекте: Build → Realtime Database → Create Database → режим
-      "Start in test mode" (бесплатно).
-   3. На странице проекта (шестерёнка → Project settings → Your apps)
-      добавьте Web App и скопируйте конфигурацию (apiKey, databaseURL, ...).
-   4. Вставьте конфигурацию вместо заглушки ниже и реализуйте чтение/запись
-      через firebase.database(). Пример замены функций БД:
-
-      // Вместо  db.get(KEY)          →  firebase.database().ref(KEY).once('value')
-      // Вместо  db.set(KEY, value)   →  firebase.database().ref(KEY).set(value)
-
-      JSON-структура данных не меняется — достаточно заменить два
-      метода в объекте DB ниже, и сайт станет общим для всех.
+   ХРАНЕНИЕ ДАННЫХ (Google Firebase Realtime Database через REST API)
+   Общая облачная база: DB_CONFIG.firebase.config.databaseURL + /portalData.json
+   - при открытии сайта данные загружаются из облака; если там null — туда
+     автоматически загружаются стартовые данные (SEED) с аккаунтом Samuel_Sung;
+   - каждое изменение (DB.set) сразу отправляется PATCH-запросом в облако;
+   - каждые 5 секунд выполняется фоновый GET-опрос, и интерфейс обновляется
+     без перезагрузки страницы (заявки, чат, списки, счётчики);
+   - localStorage используется только как офлайн-кэш и для сессии/защиты от
+     перебора; источник истины при работе в сети — облачная база Firebase.
    ============================================================================ */
 
 // Защита от встраивания портала в чужие iframe (кликджекинг).
@@ -38,69 +27,40 @@ const FOUNDER_AUTH = Object.freeze({
   hash: '4d7e75ea2fd0c50e7beb8be120872c60537e39ad8bcc0e848bfea3ec18f6e5a0'
 });
 
-/* Firebase Realtime Database Security Rules (copy to Realtime Database > Rules).
-   Issue auth.token.role/fullAccess claims only from a trusted server using the
-   Firebase Admin SDK; never let a client write its own role or claims.
-   Adapt the paths and ownership fields to the data model before enabling cloud
-   storage. Keep the default deny rules and validate the final rules in the
-   Firebase Rules Simulator.
-   {
-     "rules": {
-       ".read": false,
-       ".write": false,
-       "profiles": {
-         "$uid": {
-           ".read": "auth != null && (auth.uid === $uid || auth.token.fullAccess === true)",
-           ".write": "auth != null && auth.uid === $uid && !data.exists()",
-           ".validate": "newData.hasChildren(['nick', 'role']) && newData.child('role').val() === auth.token.role"
-         }
-       },
-       "accessRequests": {
-         "$requestId": {
-           ".read": "auth != null && auth.token.fullAccess === true",
-           ".write": "auth != null && (( !data.exists() && newData.child('uid').val() === auth.uid && newData.child('status').val() === 'pending') || auth.token.fullAccess === true)"
-         }
-       },
-       "helpRequests": {
-         "$requestId": {
-           ".read": "auth != null && (auth.token.fullAccess === true || data.child('uid').val() === auth.uid)",
-           ".write": "auth != null && (auth.token.fullAccess === true || (!data.exists() && newData.child('uid').val() === auth.uid))"
-         }
-       },
-       "chatTickets": {
-         "$ticketId": {
-           ".read": "auth != null && (auth.token.fullAccess === true || data.child('ownerUid').val() === auth.uid)",
-           ".write": "auth != null && (auth.token.fullAccess === true || (!data.exists() && newData.child('ownerUid').val() === auth.uid))"
-         }
-       },
-       "lawsuits": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
-       "checks": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
-       "orgQuestions": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
-       "judges": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
-       "insp": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
-       "admins": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
-       "announcements": { ".read": "auth != null", ".write": "auth != null && auth.token.fullAccess === true" },
-       "logs": { ".read": "auth != null && auth.token.fullAccess === true", ".write": "auth != null && auth.token.fullAccess === true" }
-     }
-   }
+/* ВАЖНО О БЕЗОПАСНОСТИ ОБЛАКА:
+   Портал работает с Realtime Database по REST API без Firebase Authentication,
+   поэтому в правилах базы (Realtime Database → Rules) чтение и запись узла
+   portalData должны быть разрешены (например, test mode). Это значит, что
+   любой, кто знает URL базы, технически может читать и изменять данные,
+   включая заявки и хэши паролей. Клиентская проверка ролей защищает только
+   интерфейс. Для полноценной защиты нужны Firebase Auth + строгие Rules
+   (или собственный backend / Cloud Functions), которые проверяют роль и
+   владельца данных на сервере.
 */
 
 /* =======================  КОНФИГУРАЦИЯ БАЗЫ ДАННЫХ  ======================= */
 const DB_CONFIG = {
-  // Префикс ключей localStorage (можно поменять, чтобы сбросить все данные)
+  // Префикс ключей localStorage: офлайн-кэш данных, сессия и защита от перебора
   storagePrefix: 'gosPortal_',
 
-  // --- Настройки для будущего подключения Firebase (шаги 1–4 в шапке файла) ---
+  // --- Google Firebase Realtime Database (REST API через fetch) ---
   firebase: {
-    enabled: false,               // поставьте true после добавления конфига
+    enabled: true,
+    dataPath: 'portalData.json',  // узел базы: https://.../portalData.json
+    pollIntervalMs: 5000,          // фоновый авто-опрос облака раз в 5 секунд
     config: {
-      apiKey: 'ВАШ_API_KEY',
-      authDomain: 'ВАШ_ПРОЕКТ.firebaseapp.com',
-      databaseURL: 'https://ВАШ_ПРОЕКТ-default-rtdb.firebaseio.com',
-      projectId: 'ВАШ_ПРОЕКТ'
+      databaseURL: 'https://arizona-gos-portal-default-rtdb.firebaseio.com',
+      projectId: 'arizona-gos-portal'
     }
   }
 };
+
+const CLOUD_KEYS = [
+  'accessRequests', 'helpRequests', 'lawsuits', 'checks', 'orgQuestions',
+  'judges', 'insp', 'admins', 'announcements', 'chatTickets', 'logs', 'nextIds'
+];
+const CLOUD_BASE_URL = String(DB_CONFIG.firebase.config.databaseURL || '').replace(/\/+$/, '');
+const CLOUD_DATA_URL = CLOUD_BASE_URL + '/' + (DB_CONFIG.firebase.dataPath || 'portalData.json');
 
 const NICK_PATTERN = /^[A-Z][a-zA-Z]+_[A-Z][a-zA-Z]+$/;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // сессия действует 12 часов
