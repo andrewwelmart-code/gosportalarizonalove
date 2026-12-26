@@ -245,7 +245,10 @@ const SEED_ACCOUNTS = [
   {
     nick: 'Samuel_Sung', role: 'След. ЦА', status: 'approved', fullAccess: true,
     passwordSalt: '41e2671d89a93a0edc188d3ddf2be19d',
-    passwordHash: '5b47b54625d535615c2b489aa2a0183394332d1b1a0e08cad6fd93f8085d7328'
+    passwordHash: '5b47b54625d535615c2b489aa2a0183394332d1b1a0e08cad6fd93f8085d7328',
+    // Фиксированное время: иначе при отсутствии аккаунта в облаке опрос каждые 3 секунды
+    // добавлял бы его заново с новым time и без нужды перерисовывал экран.
+    time: 1798267053240
   }
 ];
 
@@ -269,7 +272,7 @@ function ensureSeedAccounts() {
       while (usedIds.has(String(seedId))) seedId++;
       reqs.push({
         id: seedId, nick: acc.nick, role: acc.role, status: acc.status,
-        passwordSalt: acc.passwordSalt, passwordHash: acc.passwordHash, time: Date.now()
+        passwordSalt: acc.passwordSalt, passwordHash: acc.passwordHash, time: acc.time
       });
       changed = true;
     } else if (
@@ -849,7 +852,8 @@ function renderDashboard(root) {
   const pend = (Array.isArray(reqs) ? reqs : []).filter(r => r && r.status === 'pending').length;
   const editable = canEditAll();
   const announce = DB.get('announcements', '');
-  const dbModeBadge = '<div style="margin-top:8px"><span class="badge ok" title="Заявки на доступ синхронизируются с Firebase">Режим: Firebase (облачная БД)</span></div>';
+  const dbModeBadge = '<div style="margin-top:8px"><span class="badge ok" title="Заявки на доступ синхронизируются с Firebase Realtime Database">Заявки на доступ: Firebase (облачная БД)</span>' +
+    '<p class="muted" style="font-size:12px;margin-top:6px">Заявки на доступ синхронизируются между устройствами через Firebase. Остальные разделы (справочники, графики, списки, чат, помощь, логи) хранятся локально в этом браузере.</p></div>';
   root.innerHTML =
     '<div class="page-head"><h2>Добро пожаловать, ' + esc(state.user.nick) + '</h2>' +
     '<p>Должность: <b style="color:var(--violet-2)">' + esc(state.user.role) + '</b></p>' + dbModeBadge + '</div>' +
@@ -1850,6 +1854,7 @@ const REQUESTS_SYNC = (() => {
   const POLL_INTERVAL_MS = 3000;
   let pollTimer = null;
   let isPolling = false;
+  let lastRequestsJson = null; // последний список, который видел именно этот таб
 
   // Новая заявка: PUT только этой заявки в /portalData/accessRequests/<id>.json
   async function createRequest(newReq) {
@@ -1922,7 +1927,11 @@ const REQUESTS_SYNC = (() => {
       DB.set('accessRequests', requests);
       ensureSeedAccounts();
       const after = JSON.stringify(DB.get('accessRequests', []));
-      if (before !== after) refreshUI();
+      // Сравниваем с последним списком этого таба, а не только с localStorage:
+      // в другой вкладке того же браузера localStorage общий, и экран мог не обновиться.
+      const known = lastRequestsJson === null ? before : lastRequestsJson;
+      lastRequestsJson = after;
+      if (known !== after) refreshUI();
     } catch (e) {
       console.error('[Firebase] Ошибка сети при получении заявок:', e);
     } finally {
