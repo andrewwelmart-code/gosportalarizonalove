@@ -5,9 +5,9 @@
    - Заявки на доступ (accessRequests) синхронизируются с Firebase Realtime
      Database одним модулем REQUESTS_SYNC в конце файла:
        PUT   /portalData/accessRequests/<id>.json  — новая заявка;
-       PATCH /portalData/accessRequests/<id>.json  — только статус заявки;
+       PATCH /portalData/accessRequests/<id>.json  — статус, роль и контакты;
        GET   /portalData/accessRequests.json       — опрос раз в 3 секунды.
-   - Остальные данные портала хранятся локально в localStorage.
+   - Остальные данные и настройки r-arrow хранятся локально в localStorage.
    - localStorage также используется для сессии и защиты от перебора паролей.
    ============================================================================ */
 
@@ -1819,8 +1819,92 @@ function getAllApprovedUsers() {
     .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0));
 }
 
+const R_ARROW_BASE_URL = 'https://r-arrow.ru/api/v1';
+const R_ARROW_CONFIG_KEY = DB_CONFIG.storagePrefix + 'rArrowConfig';
+let lastAutoRArrowSyncKey = '';
+
+function getRArrowConfig() {
+  try {
+    const raw = localStorage.getItem(R_ARROW_CONFIG_KEY);
+    if (!raw) return { serverId: '1', apiToken: '' };
+    const config = JSON.parse(raw);
+    return {
+      serverId: String(config.serverId || '1'),
+      apiToken: typeof config.apiToken === 'string' ? config.apiToken.trim() : ''
+    };
+  } catch (e) {
+    console.error('[r-arrow] Не удалось прочитать настройки API из localStorage:', e);
+    return { serverId: '1', apiToken: '' };
+  }
+}
+
+function saveRArrowConfig(config) {
+  try {
+    localStorage.setItem(R_ARROW_CONFIG_KEY, JSON.stringify(config));
+    return true;
+  } catch (e) {
+    console.error('[r-arrow] Не удалось сохранить настройки API в localStorage:', e);
+    toast('Не удалось сохранить настройки r-arrow в этом браузере.', 'err');
+    return false;
+  }
+}
+
+function normalizeVkUrl(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  if (/^\d+$/.test(text)) return 'https://vk.ru/id' + text;
+  try {
+    const url = new URL(text);
+    if (url.protocol !== 'https:' || !['vk.ru', 'www.vk.ru', 'vk.com', 'www.vk.com'].includes(url.hostname)) return '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+function openUserContactsModal(id) {
+  if (!hasFullAccess()) return;
+  const user = getAllApprovedUsers().find(r => String(r.id) === String(id));
+  if (!user) return toast('Пользователь не найден', 'err');
+  openModal(
+    '<h3>Контакты пользователя</h3>' +
+    '<p class="modal-sub">' + esc(user.nick) + '</p>' +
+    '<form id="userContactsForm">' +
+      '<label style="font-size:12px;color:var(--muted)">Discord ID</label>' +
+      '<input type="text" id="userDiscordId" maxlength="100" value="' + esc(user.discord_id || '') + '" placeholder="Discord ID">' +
+      '<label style="font-size:12px;color:var(--muted)">Ссылка ВКонтакте</label>' +
+      '<input type="url" id="userVkUrl" maxlength="300" value="' + esc(user.vk_url || '') + '" placeholder="https://vk.ru/id...">' +
+      '<label style="font-size:12px;color:var(--muted)">Фракция</label>' +
+      '<input type="text" id="userFraction" maxlength="100" value="' + esc(user.fraction || '') + '" placeholder="Фракция">' +
+      '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+      '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>'
+  );
+  $('#cancelM')?.addEventListener('click', closeModal);
+  $('#userContactsForm')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!hasFullAccess()) return;
+    const vkInput = $('#userVkUrl').value.trim();
+    const vkUrl = normalizeVkUrl(vkInput);
+    if (vkInput && !vkUrl) return toast('Укажите корректную HTTPS-ссылку vk.ru или vk.com.', 'err');
+    const contacts = {
+      discord_id: clip($('#userDiscordId').value.trim(), 100),
+      vk_url: vkUrl,
+      fraction: clip($('#userFraction').value.trim(), 100)
+    };
+    const saved = await REQUESTS_SYNC.updateSocialContacts(user.id, contacts);
+    if (!saved) return toast('Не удалось сохранить контакты пользователя в Firebase.', 'err');
+    const requests = DB.get('accessRequests', []);
+    const target = requests.find(r => r && String(r.id) === String(user.id));
+    if (target) Object.assign(target, contacts);
+    DB.set('accessRequests', requests);
+    closeModal();
+    toast('Контакты сохранены', 'ok');
+    render();
+  });
+}
+
 function allUsersRowsHtml(list, canManage) {
-  const cols = canManage ? 4 : 3;
+  const cols = canManage ? 7 : 6;
   if (!list.length) {
     return '<tr><td colspan="' + cols + '" style="text-align:center;color:var(--muted);padding:30px">Пользователи не найдены</td></tr>';
   }
@@ -1828,12 +1912,16 @@ function allUsersRowsHtml(list, canManage) {
     const meta = roleGroupInfo(r.role);
     const time = Number(r.time);
     const dateStr = Number.isFinite(time) && time > 0 ? new Date(time).toLocaleString('ru-RU') : '—';
+    const discordId = String(r.discord_id || '');
+    const vkUrl = normalizeVkUrl(r.vk_url);
     let actions = '';
     if (canManage) {
       if (isSeedAccountRecord(r)) {
-        actions = '<td style="white-space:nowrap"><span class="badge violet" title="Служебный аккаунт создателя защищён от изменения роли и удаления">Защищённый аккаунт</span></td>';
+        actions = '<td style="white-space:nowrap"><button type="button" class="btn btn-outline btn-sm contacts-edit-btn" data-id="' + esc(r.id) + '">Контакты</button> ' +
+          '<span class="badge violet" title="Служебный аккаунт создателя защищён от изменения роли и удаления">Защищённый аккаунт</span></td>';
       } else {
         actions = '<td style="white-space:nowrap"><div style="display:flex;gap:7px;flex-wrap:wrap">' +
+          '<button type="button" class="btn btn-outline btn-sm contacts-edit-btn" data-id="' + esc(r.id) + '">Контакты</button>' +
           '<button type="button" class="btn btn-outline btn-sm role-change-btn" data-id="' + esc(r.id) + '">Сменить роль</button>' +
           '<button type="button" class="btn btn-danger btn-sm revoke-user-btn" data-id="' + esc(r.id) + '">Отозвать доступ</button>' +
           '</div></td>';
@@ -1845,6 +1933,13 @@ function allUsersRowsHtml(list, canManage) {
         '<b style="font-family:Montserrat">' + esc(r.nick) + '</b></div></td>' +
       '<td><div style="font-weight:700;font-family:Montserrat;font-size:12.5px">' + esc(r.role) + '</div>' +
         '<span class="badge ' + meta.cls + '" style="margin-top:5px;padding:3px 9px;font-size:10.5px">' + esc(meta.group) + '</span></td>' +
+      '<td>' + esc(r.fraction || '—') + '</td>' +
+      '<td>' + (discordId
+        ? '<button type="button" class="btn btn-outline btn-sm copy-discord-btn" data-discord-id="' + esc(discordId) + '" title="Скопировать Discord ID">' + esc(discordId) + '</button>'
+        : '—') + '</td>' +
+      '<td>' + (vkUrl
+        ? '<a href="' + esc(vkUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(vkUrl) + '</a>'
+        : '—') + '</td>' +
       '<td style="white-space:nowrap;color:var(--muted);font-size:12.5px">' + esc(dateStr) + '</td>' +
       actions + '</tr>';
   }).join('');
@@ -1858,7 +1953,8 @@ function paintAllUsers(root) {
   const all = getAllApprovedUsers();
   const list = query ? all.filter(r => {
     const meta = roleGroupInfo(r.role);
-    return [r.nick, r.role, meta.group].some(v => String(v || '').toLowerCase().includes(query));
+    return [r.nick, r.role, meta.group, r.fraction, r.discord_id, r.vk_url]
+      .some(v => String(v || '').toLowerCase().includes(query));
   }) : all;
   const canManage = hasFullAccess();
   tbody.innerHTML = allUsersRowsHtml(list, canManage);
@@ -1866,7 +1962,23 @@ function paintAllUsers(root) {
   if (count) count.textContent = query
     ? 'Найдено: ' + list.length + ' из ' + all.length
     : 'Всего пользователей: ' + all.length;
+  tbody.querySelectorAll('.copy-discord-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const discordId = btn.dataset.discordId || '';
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('Clipboard API недоступен');
+        await navigator.clipboard.writeText(discordId);
+        toast('Discord ID скопирован', 'ok');
+      } catch (e) {
+        console.error('[r-arrow] Не удалось скопировать Discord ID:', e);
+        toast('Не удалось скопировать Discord ID. Выделите и скопируйте его вручную.', 'err');
+      }
+    });
+  });
   if (!canManage) return;
+  tbody.querySelectorAll('.contacts-edit-btn').forEach(btn => {
+    btn.addEventListener('click', () => openUserContactsModal(btn.dataset.id));
+  });
   tbody.querySelectorAll('.role-change-btn').forEach(btn => {
     btn.addEventListener('click', () => openRoleChangeModal(btn.dataset.id));
   });
@@ -1877,22 +1989,155 @@ function paintAllUsers(root) {
 
 function renderAllUsers(root) {
   const canManage = hasFullAccess();
+  const rArrowConfig = canManage ? getRArrowConfig() : null;
   root.innerHTML =
     '<div class="page-head"><h2>' + esc(SECTION_ACCESS.allUsers.title) + '</h2>' +
     '<p>Все одобренные пользователи портала. ' +
     (canManage ? 'Вы можете менять роли и отзывать доступ — изменения сохраняются в Firebase.' : 'Просмотр списка пользователей.') +
     '</p></div>' +
+    (canManage ? '<div class="panel glass" style="margin-bottom:14px">' +
+      '<h3 style="margin-bottom:8px">Синхронизация r-arrow</h3>' +
+      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">Токен хранится только в localStorage этого браузера. Не вводите ключ на общедоступном устройстве.</p>' +
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">' +
+        '<label style="display:grid;gap:5px;font-size:12px;color:var(--muted)">Server ID' +
+          '<input type="number" id="rArrowServerId" min="1" step="1" value="' + esc(rArrowConfig.serverId) + '" style="min-width:120px"></label>' +
+        '<label style="display:grid;gap:5px;flex:1;min-width:240px;font-size:12px;color:var(--muted)">API-токен (Bearer)' +
+          '<input type="password" id="rArrowApiToken" maxlength="500" autocomplete="new-password" value="' + esc(rArrowConfig.apiToken) + '" placeholder="Введите API-токен"></label>' +
+        '<button type="button" class="btn btn-outline" id="saveRArrowConfig">Сохранить настройки</button>' +
+        '<button type="button" class="btn btn-primary" id="syncRArrow">Синхронизировать с r-arrow</button>' +
+      '</div></div>' : '') +
     '<div class="ls-toolbar glass" style="flex-direction:row;align-items:center;flex-wrap:wrap;gap:12px">' +
       '<input type="text" id="allUsersSearch" placeholder="Поиск по нику или должности..." autocomplete="off" maxlength="100" style="flex:1;min-width:220px">' +
       '<span class="ls-count" id="allUsersCount"></span>' +
     '</div>' +
     '<div class="table-wrap"><table><thead><tr>' +
-      '<th>Ник</th><th>Должность / группа</th><th>Дата одобрения / регистрации</th>' +
+      '<th>Ник</th><th>Должность / группа</th><th>Фракция</th><th>Discord</th><th>ВКонтакте</th><th>Дата одобрения / регистрации</th>' +
       (canManage ? '<th>Действия</th>' : '') +
     '</tr></thead><tbody id="allUsersBody"></tbody></table></div>';
   const input = root.querySelector('#allUsersSearch');
   if (input) input.addEventListener('input', () => paintAllUsers(root));
   paintAllUsers(root);
+  if (canManage) {
+    $('#saveRArrowConfig')?.addEventListener('click', () => {
+      if (!hasFullAccess()) return;
+      const serverId = $('#rArrowServerId')?.value.trim() || '';
+      const apiToken = $('#rArrowApiToken')?.value.trim() || '';
+      if (!/^[1-9]\d*$/.test(serverId)) return toast('Server ID должен быть положительным целым числом.', 'err');
+      if (apiToken.length > 500) return toast('API-токен слишком длинный.', 'err');
+      if (!saveRArrowConfig({ serverId, apiToken })) return;
+      toast('Настройки r-arrow сохранены в localStorage этого браузера.', 'ok');
+    });
+    $('#syncRArrow')?.addEventListener('click', () => syncRArrowSocial(root));
+    if (rArrowConfig.apiToken) {
+      const syncKey = rArrowConfig.serverId + ':' + rArrowConfig.apiToken;
+      if (syncKey !== lastAutoRArrowSyncKey) {
+        lastAutoRArrowSyncKey = syncKey;
+        syncRArrowSocial(root, true);
+      }
+    }
+  }
+}
+
+async function syncRArrowSocial(root, silent = false) {
+  if (!hasFullAccess()) return;
+  const serverId = root.querySelector('#rArrowServerId')?.value.trim() || '';
+  const apiToken = root.querySelector('#rArrowApiToken')?.value.trim() || '';
+  if (!/^[1-9]\d*$/.test(serverId)) {
+    if (!silent) toast('Server ID должен быть положительным целым числом.', 'err');
+    return;
+  }
+  if (!apiToken) {
+    if (!silent) toast('Введите API-токен r-arrow и сохраните настройки.', 'err');
+    return;
+  }
+  const button = root.querySelector('#syncRArrow');
+  if (button) { button.disabled = true; button.textContent = 'Синхронизация...'; }
+  try {
+    const params = new URLSearchParams({ server_id: serverId, per_page: '100' });
+    const response = await fetch(R_ARROW_BASE_URL + '/leaders/social?' + params.toString(), {
+      method: 'GET',
+      headers: { Authorization: 'Bearer ' + apiToken, Accept: 'application/json' },
+      cache: 'no-store'
+    });
+    if (!response.ok) {
+      console.error('[r-arrow] API вернул HTTP ' + response.status + ' при загрузке руководителей.');
+      if (!silent) toast('r-arrow вернул HTTP ' + response.status + '. Проверьте server_id и API-токен.', 'err');
+      return;
+    }
+    const payload = await response.json();
+    const leaders = [
+      payload,
+      payload && payload.data,
+      payload && payload.leaders,
+      payload && payload.results,
+      payload && payload.data && payload.data.leaders,
+      payload && payload.data && payload.data.results
+    ].find(Array.isArray);
+    if (!leaders) {
+      console.error('[r-arrow] Неожиданный формат ответа leaders/social:', payload);
+      if (!silent) toast('Не удалось прочитать список руководителей из ответа r-arrow.', 'err');
+      return;
+    }
+
+    const portalUsers = getAllApprovedUsers();
+    const usersByNick = new Map(portalUsers.map(user => [user.nick.trim().toLowerCase(), user]));
+    let matched = 0;
+    let updated = 0;
+    let failed = 0;
+    for (const leader of leaders) {
+      if (!leader || typeof leader !== 'object' ||
+          leader.active === false || leader.is_active === false || leader.disabled === true) continue;
+      const nickname = typeof leader.nickname === 'string' ? leader.nickname.trim().toLowerCase() : '';
+      const user = usersByNick.get(nickname);
+      if (!user) continue;
+      matched++;
+
+      const contacts = {};
+      if (leader.discord_id !== undefined && leader.discord_id !== null) {
+        contacts.discord_id = clip(String(leader.discord_id).trim(), 100);
+      }
+      if (leader.vk_url !== undefined && leader.vk_url !== null) {
+        const vkUrl = normalizeVkUrl(leader.vk_url);
+        if (vkUrl) contacts.vk_url = vkUrl;
+        else if (String(leader.vk_url).trim()) {
+          console.warn('[r-arrow] Пропущена некорректная VK-ссылка для пользователя ' + user.nick);
+        }
+      }
+      const fractionValue = leader.fraction || leader.faction || leader.fraction_name || leader.faction_name;
+      const fraction = fractionValue && typeof fractionValue === 'object'
+        ? (fractionValue.name || fractionValue.title)
+        : fractionValue;
+      if (fraction !== undefined && fraction !== null) {
+        contacts.fraction = clip(String(fraction).trim(), 100);
+      }
+      const changed = Object.keys(contacts).some(key => String(user[key] || '') !== String(contacts[key] || ''));
+      if (!changed) continue;
+      const saved = await REQUESTS_SYNC.updateSocialContacts(user.id, contacts);
+      if (!saved) { failed++; continue; }
+      const latest = DB.get('accessRequests', []);
+      const target = latest.find(item => item && String(item.id) === String(user.id));
+      if (target) Object.assign(target, contacts);
+      DB.set('accessRequests', latest);
+      updated++;
+    }
+    if (root.isConnected && root.querySelector('#allUsersBody')) paintAllUsers(root);
+    const summary = 'Синхронизация завершена: обновлено ' + updated + ' из ' + matched + ' совпавших пользователей' +
+      (failed ? ', ошибок сохранения: ' + failed + '.' : '.');
+    if (failed) {
+      console.error('[r-arrow] ' + summary);
+      toast(summary + ' Проверьте доступность Firebase.', 'err');
+    } else if (!silent) {
+      toast(summary, 'ok');
+    }
+  } catch (e) {
+    console.error('[r-arrow] Не удалось подключиться к API. Возможна блокировка CORS; контакты можно внести вручную кнопкой «Контакты».', e);
+    if (!silent) toast('Не удалось подключиться к r-arrow (возможно, CORS). Можно внести контакты вручную.', 'err');
+  } finally {
+    if (button && root.querySelector('#syncRArrow') === button) {
+      button.disabled = false;
+      button.textContent = 'Синхронизировать с r-arrow';
+    }
+  }
 }
 
 function openRoleChangeModal(id) {
@@ -2203,6 +2448,30 @@ const REQUESTS_SYNC = (() => {
     }
   }
 
+  // Контакты и фракция хранятся в той же записи одобренной заявки пользователя.
+  async function updateSocialContacts(id, contacts) {
+    const updates = {};
+    ['discord_id', 'vk_url', 'fraction'].forEach(key => {
+      if (Object.prototype.hasOwnProperty.call(contacts, key)) updates[key] = contacts[key];
+    });
+    if (!Object.keys(updates).length) return true;
+    try {
+      const res = await fetch(REQUESTS_URL + '/' + encodeURIComponent(String(id)) + '.json', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates)
+      });
+      if (!res.ok) {
+        console.error('[Firebase] Ошибка сохранения контактов пользователя: HTTP ' + res.status);
+        return false;
+      }
+      return true;
+    } catch (e) {
+      console.error('[Firebase] Ошибка сети при сохранении контактов пользователя:', e);
+      return false;
+    }
+  }
+
   // Отзыв доступа: удаляет только конкретную запись аккаунта из Firebase.
   async function deleteRequest(id) {
     try {
@@ -2269,7 +2538,7 @@ const REQUESTS_SYNC = (() => {
     pollTimer = setInterval(pullRequests, POLL_INTERVAL_MS);
   }
 
-  return { createRequest, updateStatus, updateRole, deleteRequest, pullRequests, start };
+  return { createRequest, updateStatus, updateRole, updateSocialContacts, deleteRequest, pullRequests, start };
 })();
 
 /* ============================  СТАРТ  ============================ */
