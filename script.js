@@ -62,6 +62,29 @@ const CLOUD_KEYS = [
 const CLOUD_BASE_URL = String(DB_CONFIG.firebase.config.databaseURL || '').replace(/\/+$/, '');
 const CLOUD_DATA_URL = CLOUD_BASE_URL + '/' + (DB_CONFIG.firebase.dataPath || 'portalData.json');
 
+// Единое состояние синхронизации с Firebase (один механизм push/pull на весь портал).
+const CLOUD_SYNC = {
+  ready: false,        // включает автоотправку только после первичной загрузки страницы
+  isPushing: false,
+  isPulling: false,
+  pendingPush: false,
+  pushTimer: null
+};
+
+function isCloudEnabled() {
+  return DB_CONFIG.firebase.enabled === true && Boolean(CLOUD_DATA_URL);
+}
+
+// Дебаунс 300 мс: несколько подряд идущих DB.set отправляются одним PUT.
+function scheduleCloudPush(delayMs = 300) {
+  if (!CLOUD_SYNC.ready || !isCloudEnabled()) return;
+  clearTimeout(CLOUD_SYNC.pushTimer);
+  CLOUD_SYNC.pushTimer = setTimeout(() => {
+    CLOUD_SYNC.pushTimer = null;
+    pushCloudData();
+  }, delayMs);
+}
+
 const NICK_PATTERN = /^[A-Z][a-zA-Z]+_[A-Z][a-zA-Z]+$/;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // сессия действует 12 часов
 const COOLDOWN_MS = 30_000;
@@ -158,6 +181,13 @@ const CHECK_STATUSES = ['Запланирована','Проведяется','�
 
 /* ============================  СЛОЙ ХРАНЕНИЯ  ============================ */
 const DB_ARRAY_KEYS = ['accessRequests', 'helpRequests', 'lawsuits', 'checks', 'orgQuestions', 'judges', 'insp', 'admins', 'chatTickets', 'logs'];
+function writeLocalData(key, value) {
+  try {
+    localStorage.setItem(DB_CONFIG.storagePrefix + key, JSON.stringify(value));
+  } catch (e) {
+    console.error('LocalStorage write failed:', e);
+  }
+}
 const DB = {
   get(key, fallback) {
     const fb = fallback !== undefined ? fallback : (DB_ARRAY_KEYS.includes(key) ? [] : undefined);
@@ -173,7 +203,16 @@ const DB = {
     } catch { return fb; }
   },
   set(key, value) {
-    localStorage.setItem(DB_CONFIG.storagePrefix + key, JSON.stringify(value));
+    writeLocalData(key, value);
+    // Любое изменение облачных данных автоматически отправляется в Firebase.
+    if (DB_CONFIG.firebase.enabled === true && CLOUD_KEYS.includes(key)) {
+      scheduleCloudPush();
+    }
+  },
+  // Запись только в локальный кэш — используется при применении данных из Firebase,
+  // чтобы не запускать обратный PUT и не зацикливать синхронизацию.
+  setLocal(key, value) {
+    writeLocalData(key, value);
   }
 };
 
@@ -270,7 +309,7 @@ function isSeedFullAccount(nick, role) {
 
 function ensureSeedAccounts() {
   const reqs = DB.get('accessRequests', []);
-  if (!Array.isArray(reqs)) return;
+  if (!Array.isArray(reqs)) return false;
   let changed = false;
   for (const acc of SEED_ACCOUNTS) {
     const existing = reqs.find(r => r && typeof r.nick === 'string' && r.nick.toLowerCase() === acc.nick.toLowerCase());
@@ -292,6 +331,7 @@ function ensureSeedAccounts() {
     }
   }
   if (changed) DB.set('accessRequests', reqs);
+  return changed;
 }
 
 seedIfEmpty();
@@ -725,12 +765,15 @@ function enterApp(rawUser) {
     return false;
   }
   state.user = user;
+  state.currentSection = 'dashboard';
+  state.currentTicket = null;
   localStorage.setItem('gosPortal_session', JSON.stringify(user));
   showScreen('appScreen');
   $('#userNick').textContent = user.nick;
   $('#userRole').textContent = user.role;
   buildNav();
-  navigate('dashboard');
+  // Сразу открываем панель управления после успешного входа.
+  render();
   return true;
 }
 
@@ -811,15 +854,29 @@ function updateNavBadges() {
 function navigate(section) {
   if (section !== 'dashboard' && !hasAccess(section)) return toast('Нет доступа к разделу', 'err');
   state.currentSection = section;
-  document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.key === section));
+  render();
+}
+
+// Перерисовывает активный экран/счётчики для текущего пользователя.
+// Используется после входа, навигации и обновления данных из Firebase.
+function render() {
+  if (!state.user) return;
   const content = $('#mainContent');
-  if (section === 'dashboard') return renderDashboard(content);
+  if (!content) return;
+  let section = state.currentSection || 'dashboard';
+  if (section !== 'dashboard' && !hasAccess(section)) {
+    section = 'dashboard';
+    state.currentSection = section;
+  }
+  document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.key === section));
   const renderers = {
     lawsuits: renderLawsuits, checks: renderChecks, orgQuestions: renderOrgQuestions, judges: renderStaff,
     insp: renderStaff, admins: renderStaff, chat: renderChat,
     accessReq: renderAccessRequests, helpDesk: renderHelpDesk, logs: renderLogs
   };
-  (renderers[section] || renderDashboard)(content, section);
+  if (section === 'dashboard') renderDashboard(content);
+  else (renderers[section] || renderDashboard)(content, section);
+  updateNavBadges();
 }
 
 /* ============================  ГЛАВНАЯ  ============================ */
@@ -1820,71 +1877,106 @@ function newTicketModal() {
   });
 }
 
-/* === МГНОВЕННАЯ СИНХРОНИЗАЦИЯ С FIREBASE V2 === */
-(function initDirectFirebaseSyncV2() {
-  if (!DB_CONFIG?.firebase?.enabled || !CLOUD_DATA_URL) return;
-  let isPushing = false;
-
-  function buildPayload() {
-    const payload = {};
-    for (const k of CLOUD_KEYS) {
-      const val = DB.get(k, null);
-      if (val !== null && val !== undefined) payload[k] = val;
-    }
-    return payload;
+/* === СИНХРОНИЗАЦИЯ С FIREBASE REALTIME DATABASE === */
+function buildCloudPayload() {
+  const payload = {};
+  for (const key of CLOUD_KEYS) {
+    const value = DB.get(key, null);
+    if (value !== null && value !== undefined) payload[key] = value;
   }
+  return payload;
+}
 
-  async function pushToFirebase() {
-    isPushing = true;
-    try {
-      const payload = buildPayload();
-      const res = await fetch(CLOUD_DATA_URL, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) console.error('Firebase PUT error:', res.status);
-    } catch (e) {
-      console.error('Firebase PUT failed:', e);
-    } finally {
-      setTimeout(() => { isPushing = false; }, 1000);
-    }
+// Отправляет весь актуальный набор CLOUD_KEYS в Firebase (PUT /portalData.json).
+async function pushCloudData() {
+  if (!isCloudEnabled()) return false;
+  if (CLOUD_SYNC.isPushing) {
+    CLOUD_SYNC.pendingPush = true;
+    return false;
   }
-
-  const origSet = DB.set.bind(DB);
-  DB.set = function(key, value) {
-    origSet(key, value);
-    if (CLOUD_KEYS.includes(key)) {
-      pushToFirebase();
+  CLOUD_SYNC.isPushing = true;
+  try {
+    // Гарантируем, что аккаунт Samuel_Sung с корректными хэшами попадёт в облако.
+    ensureSeedAccounts();
+    const payload = buildCloudPayload();
+    const res = await fetch(CLOUD_DATA_URL, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      console.error('Firebase PUT error:', res.status);
+      return false;
     }
-  };
-
-  async function pullFromFirebase() {
-    if (isPushing) return;
-    try {
-      const res = await fetch(CLOUD_DATA_URL + '?t=' + Date.now());
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data || typeof data !== 'object') {
-        await pushToFirebase();
-        return;
-      }
-      let changed = false;
-      for (const k of CLOUD_KEYS) {
-        if (data[k] !== undefined && JSON.stringify(DB.get(k, null)) !== JSON.stringify(data[k])) {
-          origSet(k, data[k]);
-          changed = true;
-        }
-      }
-      if (changed && typeof render === 'function' && !document.activeElement?.matches('input, textarea, select')) {
-        render();
-      }
-    } catch (e) {
-      console.error('Firebase GET failed:', e);
+    return true;
+  } catch (e) {
+    console.error('Firebase PUT failed:', e);
+    return false;
+  } finally {
+    CLOUD_SYNC.isPushing = false;
+    if (CLOUD_SYNC.pendingPush) {
+      CLOUD_SYNC.pendingPush = false;
+      scheduleCloudPush();
     }
   }
+}
 
-  pullFromFirebase();
-  setInterval(pullFromFirebase, 4000);
-})();
+// Загружает данные из Firebase. Если узел пуст — загружает стартовые данные в облако.
+async function pullCloudData() {
+  if (!isCloudEnabled() || !CLOUD_SYNC.ready) return;
+  // Не перетираем локальные изменения, которые ещё не успели отправиться в облако.
+  if (CLOUD_SYNC.isPushing || CLOUD_SYNC.isPulling || CLOUD_SYNC.pushTimer) return;
+  CLOUD_SYNC.isPulling = true;
+  try {
+    const res = await fetch(CLOUD_DATA_URL + '?t=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) {
+      console.error('Firebase GET error:', res.status);
+      return;
+    }
+    const data = await res.json();
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      await pushCloudData();
+      return;
+    }
+
+    let changed = false;
+    for (const key of CLOUD_KEYS) {
+      const cloudValue = data[key];
+      if (cloudValue === undefined || cloudValue === null) continue;
+      if (JSON.stringify(DB.get(key, null)) !== JSON.stringify(cloudValue)) {
+        DB.setLocal(key, cloudValue);
+        changed = true;
+      }
+    }
+
+    // После загрузки из Firebase проверяем/восстанавливаем аккаунт создателя.
+    if (ensureSeedAccounts()) changed = true;
+
+    if (changed && state.user) {
+      const active = document.activeElement;
+      const isTyping = active && typeof active.matches === 'function' && active.matches('input, textarea, select');
+      if (!isTyping) render();
+    }
+  } catch (e) {
+    console.error('Firebase GET failed:', e);
+  } finally {
+    CLOUD_SYNC.isPulling = false;
+  }
+}
+
+function initDirectFirebaseSyncV2() {
+  if (!isCloudEnabled()) return;
+  CLOUD_SYNC.ready = true;
+  pullCloudData();
+  setInterval(pullCloudData, DB_CONFIG.firebase.pollIntervalMs || 5000);
+}
+
+/* ============================  СТАРТ  ============================ */
+$('#logoutBtn').addEventListener('click', logout);
+$('#burger').addEventListener('click', () => {
+  $('#sidebar').classList.toggle('open');
+  $('#burger').classList.toggle('open');
+});
+initAuthScreen();
+initDirectFirebaseSyncV2();
 
