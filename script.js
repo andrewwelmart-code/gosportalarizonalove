@@ -1827,3 +1827,75 @@ $('#burger').addEventListener('click', () => {
   $('#burger').classList.toggle('open');
 });
 initAuthScreen();
+/* === ПРИНУДИТЕЛЬНАЯ СИНХРОНИЗАЦИЯ С FIREBASE === */
+(function initDirectFirebaseSync() {
+  if (!DB_CONFIG?.firebase?.enabled || !CLOUD_DATA_URL) return;
+  let pushTimer = null;
+  let lastCloudJson = '';
+
+  function buildPayload() {
+    const payload = {};
+    for (const k of CLOUD_KEYS) {
+      const val = DB.get(k, null);
+      if (val !== null && val !== undefined) payload[k] = val;
+    }
+    return payload;
+  }
+
+  async function pushToFirebase() {
+    try {
+      const payload = buildPayload();
+      const bodyStr = JSON.stringify(payload);
+      if (bodyStr === lastCloudJson) return;
+      const res = await fetch(CLOUD_DATA_URL, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: bodyStr
+      });
+      if (res.ok) lastCloudJson = bodyStr;
+      else console.error('Firebase PUT error:', res.status);
+    } catch (e) {
+      console.error('Firebase PUT failed:', e);
+    }
+  }
+
+  const origSet = DB.set.bind(DB);
+  DB.set = function(key, value) {
+    origSet(key, value);
+    if (CLOUD_KEYS.includes(key)) {
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(pushToFirebase, 300);
+    }
+  };
+
+  async function pullFromFirebase() {
+    try {
+      const res = await fetch(CLOUD_DATA_URL);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || typeof data !== 'object') {
+        await pushToFirebase();
+        return;
+      }
+      const incomingStr = JSON.stringify(data);
+      if (incomingStr === lastCloudJson) return;
+      lastCloudJson = incomingStr;
+      let changed = false;
+      for (const k of CLOUD_KEYS) {
+        if (data[k] !== undefined && JSON.stringify(DB.get(k, null)) !== JSON.stringify(data[k])) {
+          origSet(k, data[k]);
+          changed = true;
+        }
+      }
+      if (changed && typeof render === 'function' && !document.activeElement?.matches('input, textarea, select')) {
+        render();
+      }
+    } catch (e) {
+      console.error('Firebase GET failed:', e);
+    }
+  }
+
+  pullFromFirebase();
+  setInterval(pullFromFirebase, 5000);
+})();
+
