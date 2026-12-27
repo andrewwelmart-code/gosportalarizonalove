@@ -692,6 +692,21 @@ function initAuthScreen() {
     sel.appendChild(og);
   }
 
+  const applyVk = $('#applyVk');
+  const applyNoVk = $('#applyNoVk');
+  const applyDiscord = $('#applyDiscord');
+  const applyDiscordWrap = $('#applyDiscordWrap');
+  const updateContactRequirements = () => {
+    const discordRequired = applyNoVk.checked || !applyVk.value.trim();
+    applyDiscordWrap.classList.toggle('hidden', !discordRequired);
+    applyDiscord.required = discordRequired;
+    applyVk.required = !discordRequired;
+  };
+  applyVk.addEventListener('input', updateContactRequirements);
+  applyNoVk.addEventListener('change', updateContactRequirements);
+  applyDiscord.addEventListener('input', updateContactRequirements);
+  updateContactRequirements();
+
   $('#applyForm').addEventListener('submit', async e => {
     e.preventDefault();
     if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
@@ -700,11 +715,16 @@ function initAuthScreen() {
     const nick = clip($('#applyNick').value.trim(), 32);
     const password = $('#applyPassword').value;
     const role = $('#applyRole').value;
-    const vkInput = $('#applyVk').value.trim();
+    const vkInput = applyVk.value.trim();
     const cleanVkUrl = normalizeVkUrl(vkInput);
+    const discordInput = applyDiscord.value.trim();
+    const cleanDiscord = normalizeDiscordContact(discordInput);
     if (!NICK_PATTERN.test(nick)) return toast('Ник должен быть в формате Nick_Name, например Ivan_Petrov', 'err');
-    if (!vkInput) return toast('Укажите ссылку или ID ВКонтакте.', 'err');
-    if (!cleanVkUrl) return toast('Укажите корректную ссылку или ID ВКонтакте (vk.com или vk.ru).', 'err');
+    if (vkInput && !cleanVkUrl) return toast('Укажите корректную ссылку или ID ВКонтакте (vk.com или vk.ru).', 'err');
+    if (discordInput && cleanDiscord === null) {
+      return toast('Discord должен быть username (2–32 символа) или ID из 17–20 цифр.', 'err');
+    }
+    if (!cleanVkUrl && !cleanDiscord) return toast('Укажите ссылку/ID ВКонтакте или Discord username/ID.', 'err');
     if (password.length < PASSWORD_MIN_LENGTH || password.length > 100) return toast('Пароль должен содержать от ' + PASSWORD_MIN_LENGTH + ' до 100 символов', 'err');
     if (!ROLES.some(r => !r.full && r.name === role)) return toast('Выберите должность из списка', 'err');
     const reqs = DB.get('accessRequests', []);
@@ -719,7 +739,10 @@ function initAuthScreen() {
     const accessCheck = await checkRArrowAccess(nick);
     const autoApproved = Boolean(accessCheck && accessCheck.has_access === true && accessCheck.disabled === false);
     const now = Date.now();
-    const newReq = { id: now, nick, role, vk: cleanVkUrl, passwordSalt, passwordHash, status: autoApproved ? 'approved' : 'pending', time: now };
+    const newReq = {
+      id: now, nick, role, vk: cleanVkUrl, discord: cleanDiscord,
+      passwordSalt, passwordHash, status: autoApproved ? 'approved' : 'pending', time: now
+    };
     const latest = DB.get('accessRequests', []);
     latest.push(newReq);
     if (await DB.set('accessRequests', latest) === false) {
@@ -2364,7 +2387,7 @@ function renderStaff(root, section) {
         '<div class="person-top"><div class="avatar">' + esc(initials(p.nick)) + '</div>' +
         '<div><div class="person-name">' + esc(p.nick) + '</div><div class="person-role">' + esc(p.role) + '</div></div></div>' +
         '<div class="person-meta">' +
-          '<span>' + icon(NAV_ICONS.chat) + ' VK: ' + esc(p.vk || '—') + '</span>' +
+          '<span>' + icon(NAV_ICONS.chat) + ' VK: ' + esc(p.vk || 'Не указан') + '</span>' +
           '<span>' + icon(NAV_ICONS.chat) + ' Discord: ' + esc(p.discord || '—') + '</span>' +
           '<span>Выговоры: <b class="strikes ' + (Number(p.strikes) >= 2 ? 'high' : Number(p.strikes) === 1 ? 'mid' : 'low') + '">' + esc(p.strikes || 0) + '/3</b></span>' +
         '</div>' +
@@ -2451,6 +2474,17 @@ function renderAccessRequests(root) {
     '<div class="page-head"><h2>' + esc(SECTION_ACCESS.accessReq.title) + '</h2><p>Одобряйте или отклоняйте заявки на регистрацию в портале.</p></div>' +
     (reqs.length ? reqs.map(r => {
       const applicantVk = r.status === 'pending' ? normalizeVkUrl(r.vk || r.vk_url) : '';
+        const applicantDiscord = r.status === 'pending'
+          ? normalizeDiscordContact(r.discord || r.discord_id || '')
+          : '';
+        const applicantDiscordHtml = applicantDiscord
+          ? '<div class="req-time">' +
+              (applicantVk ? 'Discord: ' : '<span class="badge pending">Нет ВК</span> · Discord: ') +
+              '<button type="button" class="btn btn-outline btn-sm copy-discord-btn" data-discord-id="' +
+                esc(applicantDiscord) + '" title="Скопировать Discord">' + esc(applicantDiscord) + '</button></div>'
+          : (r.status === 'pending' && !applicantVk
+            ? '<div class="req-time">Контакт не указан</div>'
+            : '');
       return '<div class="request-card glass" data-id="' + esc(r.id) + '">' +
         '<div class="req-info"><div class="req-nick">' + esc(r.nick) + '</div>' +
         (r.status === 'pending' && hasFullAccess()
@@ -2462,6 +2496,7 @@ function renderAccessRequests(root) {
         (applicantVk
           ? '<div class="req-time">ВКонтакте: <a href="' + esc(applicantVk) + '" target="_blank" rel="noopener noreferrer">Открыть профиль</a></div>'
           : '') +
+        applicantDiscordHtml +
         '<div class="req-time">' + new Date(r.time).toLocaleString('ru-RU') + '</div></div>' +
         '<span class="status-pill ' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? r.status : 'rejected') + '">' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? statusLabels[r.status] : 'Отклонено') + '</span>' +
         (r.status === 'pending' ? '<div class="request-actions">' +
@@ -2478,6 +2513,7 @@ function renderAccessRequests(root) {
     });
     card.querySelector('.reject-r')?.addEventListener('click', () => setReqStatus(id, 'rejected', root));
   });
+  bindDiscordCopyButtons(root);
 }
 
 async function setReqStatus(id, status, root, role) {
@@ -2978,6 +3014,14 @@ function normalizeVkUrl(value) {
   }
 }
 
+function normalizeDiscordContact(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  if (text.length > 100 || /[\u0000-\u001f\u007f]/.test(text)) return null;
+  if (/^\d+$/.test(text)) return /^\d{17,20}$/.test(text) ? text : null;
+  return /^[A-Za-z0-9._-]{2,32}(?:#[0-9]{4})?$/.test(text) ? text : null;
+}
+
 function openUserContactsModal(id) {
   if (!hasFullAccess()) return;
   const user = getAllApprovedUsers().find(r => String(r.id) === String(id));
@@ -3029,7 +3073,7 @@ function allUsersRowsHtml(list, canManage) {
     const meta = roleGroupInfo(r.role);
     const time = Number(r.time);
     const dateStr = Number.isFinite(time) && time > 0 ? new Date(time).toLocaleString('ru-RU') : '—';
-    const discordId = String(r.discord_id || '');
+    const discordId = String(r.discord_id || r.discord || '');
     const vkUrl = normalizeVkUrl(r.vk_url || r.vk);
     let actions = '';
     if (canManage) {
@@ -3056,7 +3100,7 @@ function allUsersRowsHtml(list, canManage) {
         : '—') + '</td>' +
       '<td>' + (vkUrl
         ? '<a href="' + esc(vkUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(vkUrl) + '</a>'
-        : '—') + '</td>' +
+        : 'Не указан') + '</td>' +
       '<td style="white-space:nowrap;color:var(--muted);font-size:12.5px">' + esc(dateStr) + '</td>' +
       actions + '</tr>';
   }).join('');
@@ -3070,7 +3114,7 @@ function paintAllUsers(root) {
   const all = getAllApprovedUsers();
   const list = query ? all.filter(r => {
     const meta = roleGroupInfo(r.role);
-    return [r.nick, r.role, meta.group, r.fraction, r.discord_id, r.vk_url, r.vk]
+    return [r.nick, r.role, meta.group, r.fraction, r.discord_id, r.discord, r.vk_url, r.vk]
       .some(v => String(v || '').toLowerCase().includes(query));
   }) : all;
   const canManage = hasFullAccess();
@@ -3079,19 +3123,7 @@ function paintAllUsers(root) {
   if (count) count.textContent = query
     ? 'Найдено: ' + list.length + ' из ' + all.length
     : 'Всего пользователей: ' + all.length;
-  tbody.querySelectorAll('.copy-discord-btn').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const discordId = btn.dataset.discordId || '';
-      try {
-        if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('Clipboard API недоступен');
-        await navigator.clipboard.writeText(discordId);
-        toast('Discord ID скопирован', 'ok');
-      } catch (e) {
-        console.error('[r-arrow] Не удалось скопировать Discord ID:', e);
-        toast('Не удалось скопировать Discord ID. Выделите и скопируйте его вручную.', 'err');
-      }
-    });
-  });
+  bindDiscordCopyButtons(tbody);
   if (!canManage) return;
   tbody.querySelectorAll('.contacts-edit-btn').forEach(btn => {
     btn.addEventListener('click', () => openUserContactsModal(btn.dataset.id));
@@ -3101,6 +3133,22 @@ function paintAllUsers(root) {
   });
   tbody.querySelectorAll('.revoke-user-btn').forEach(btn => {
     btn.addEventListener('click', () => revokeUserAccess(btn.dataset.id));
+  });
+}
+
+function bindDiscordCopyButtons(root) {
+  root.querySelectorAll('.copy-discord-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const discordId = btn.dataset.discordId || '';
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('Clipboard API недоступен');
+        await navigator.clipboard.writeText(discordId);
+        toast('Discord скопирован', 'ok');
+      } catch (e) {
+        console.error('[Contacts] Не удалось скопировать Discord:', e);
+        toast('Не удалось скопировать Discord. Выделите и скопируйте его вручную.', 'err');
+      }
+    });
   });
 }
 

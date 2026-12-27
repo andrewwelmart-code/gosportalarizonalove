@@ -12,7 +12,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20261226">
+<link rel="stylesheet" href="style.css?v=20261226-discord">
 </head>
 <body>
 <noscript><div style="padding:24px;text-align:center;font-family:sans-serif;color:#fff;background:#0d0914">Для работы портала необходимо включить JavaScript.</div></noscript>
@@ -47,7 +47,16 @@
       <label>Игровой Nick_Name</label>
       <input type="text" id="applyNick" placeholder="Например: Ivan_Petrov" autocomplete="off" maxlength="32" required>
       <label>ВКонтакте (ссылка или ID)</label>
-      <input type="text" id="applyVk" placeholder="https://vk.com/id123456 или @nick" inputmode="url" autocomplete="off" maxlength="300" required>
+      <input type="text" id="applyVk" placeholder="https://vk.com/id123456 или @nick" inputmode="url" autocomplete="off" maxlength="300">
+      <label style="display:flex;align-items:center;gap:8px;margin:0">
+        <input type="checkbox" id="applyNoVk" style="width:auto;margin:0">
+        <span>Нету ВК — войти через Discord</span>
+      </label>
+      <div id="applyDiscordWrap" class="hidden">
+        <label>Discord (username или ID)</label>
+        <input type="text" id="applyDiscord" placeholder="username или 123456789012345678" autocomplete="off" maxlength="100">
+      </div>
+      <small style="color:var(--muted);line-height:1.4">Укажите ВК или Discord — хотя бы одно поле обязательно.</small>
       <label>Придумайте пароль (минимум 8 символов)</label>
       <input type="password" id="applyPassword" placeholder="Не менее 8 символов" autocomplete="new-password" minlength="8" maxlength="100" required>
       <label>Ваша должность</label>
@@ -108,6 +117,6 @@
 <div id="modalRoot" class="modal-overlay hidden"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script type="module" src="script.js?v=20261226"></script>
+<script type="module" src="script.js?v=20261226-discord"></script>
 </body>
 </html>
