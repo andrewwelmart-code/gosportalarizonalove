@@ -2084,7 +2084,10 @@ function renderWeeklyReports(root) {
     .sort((a, b) => (Number(b.submittedAt) || 0) - (Number(a.submittedAt) || 0));
   const period = getCurrentWeekPeriod();
   const currentReport = reports.find(report => report.weekStart === period.start);
-  const tabs = leaders.map(leader =>
+  const visibleLeaders = isModerator
+    ? leaders
+    : leaders.filter(leader => leader.nick.toLowerCase() === state.user.nick.toLowerCase());
+  const tabs = visibleLeaders.map(leader =>
     '<button type="button" class="btn ' +
       (leader.nick.toLowerCase() === selectedNick.toLowerCase() ? 'btn-primary' : 'btn-outline') +
       '" data-weekly-leader="' + esc(leader.nick) + '">' + esc(leader.nick) + ' · ' + esc(leader.role) + '</button>'
