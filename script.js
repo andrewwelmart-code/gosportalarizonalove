@@ -2159,37 +2159,69 @@ function getAllApprovedUsers() {
     .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0));
 }
 
-const R_ARROW_CONFIG_KEY = DB_CONFIG.storagePrefix + 'rArrowConfig';
+const R_ARROW_TOKEN_KEY = 'gosPortal_rArrowToken';
+const R_ARROW_SERVER_ID_KEY = 'gosPortal_rArrowServerId';
+const R_ARROW_LEGACY_CONFIG_KEY = DB_CONFIG.storagePrefix + 'rArrowConfig';
 let lastAutoRArrowSyncServer = '';
+
+function getRArrowToken() {
+  try {
+    return String(localStorage.getItem(R_ARROW_TOKEN_KEY) || '').trim();
+  } catch (e) {
+    console.error('[r-arrow] Не удалось прочитать API-токен из localStorage:', e);
+    return '';
+  }
+}
 
 function getRArrowConfig() {
   try {
-    const raw = localStorage.getItem(R_ARROW_CONFIG_KEY);
-    if (!raw) return { serverId: '1' };
-    const config = JSON.parse(raw);
-    const serverId = String(config && config.serverId || '1');
-    if (config && typeof config === 'object' && Object.prototype.hasOwnProperty.call(config, 'apiToken')) {
-      localStorage.setItem(R_ARROW_CONFIG_KEY, JSON.stringify({ serverId }));
-      console.info('[r-arrow] Removed a previously browser-stored API token; configure R_ARROW_TOKEN in Netlify.');
+    let serverId = localStorage.getItem(R_ARROW_SERVER_ID_KEY) || '';
+    const legacyRaw = localStorage.getItem(R_ARROW_LEGACY_CONFIG_KEY);
+    if (legacyRaw) {
+      try {
+        const legacyConfig = JSON.parse(legacyRaw);
+        if (!serverId && legacyConfig && typeof legacyConfig.serverId === 'string') {
+          serverId = legacyConfig.serverId;
+        }
+        if (legacyConfig && Object.prototype.hasOwnProperty.call(legacyConfig, 'apiToken')) {
+          console.info('[r-arrow] Удалён токен из устаревшей настройки; сохраните ключ заново через интерфейс.');
+        }
+      } catch (e) {
+        console.error('[r-arrow] Не удалось разобрать устаревшие настройки API:', e);
+      }
+      localStorage.removeItem(R_ARROW_LEGACY_CONFIG_KEY);
     }
-    return { serverId };
+    serverId = String(serverId || '1');
+    localStorage.setItem(R_ARROW_SERVER_ID_KEY, serverId);
+    return { serverId, hasToken: Boolean(getRArrowToken()) };
   } catch (e) {
     console.error('[r-arrow] Не удалось прочитать настройки API из localStorage:', e);
-    try { localStorage.removeItem(R_ARROW_CONFIG_KEY); }
-    catch (removeError) { console.error('[r-arrow] Не удалось удалить повреждённые настройки:', removeError); }
-    return { serverId: '1' };
+    return { serverId: '1', hasToken: Boolean(getRArrowToken()) };
   }
 }
 
 function saveRArrowConfig(config) {
   try {
-    localStorage.setItem(R_ARROW_CONFIG_KEY, JSON.stringify({ serverId: config.serverId }));
+    const token = String(config.apiToken || '').trim();
+    if (/[\r\n]/.test(token)) {
+      toast('API-ключ содержит недопустимые символы переноса строки.', 'err');
+      return false;
+    }
+    if (token) localStorage.setItem(R_ARROW_TOKEN_KEY, token);
+    localStorage.setItem(R_ARROW_SERVER_ID_KEY, String(config.serverId));
     return true;
   } catch (e) {
     console.error('[r-arrow] Не удалось сохранить настройки API в localStorage:', e);
-    toast('Не удалось сохранить настройки r-arrow в этом браузере.', 'err');
+    toast('Не удалось сохранить настройки r-arrow в localStorage этого браузера.', 'err');
     return false;
   }
+}
+
+function getRArrowProxyHeaders() {
+  const headers = { Accept: 'application/json' };
+  const token = getRArrowToken();
+  if (token) headers['X-R-Arrow-Token'] = token;
+  return headers;
 }
 
 async function checkRArrowAccess(nick) {
@@ -2201,7 +2233,7 @@ async function checkRArrowAccess(nick) {
   const params = new URLSearchParams({ action: 'check', server_id: serverId, nick });
   try {
     const response = await fetch('/.netlify/functions/r-arrow?' + params.toString(), {
-      headers: { Accept: 'application/json' },
+      headers: getRArrowProxyHeaders(),
       cache: 'no-store'
     });
     const payload = await response.json();
@@ -2362,11 +2394,15 @@ function renderAllUsers(root) {
     '</p></div>' +
     (canManage ? '<div class="panel glass" style="margin-bottom:14px">' +
       '<h3 style="margin-bottom:8px">Синхронизация r-arrow</h3>' +
-      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">API-токен хранится только на сервере Netlify в переменной R_ARROW_TOKEN.</p>' +
+      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">Ключ сохраняется в localStorage этого браузера. Если R_ARROW_TOKEN задан в Netlify, серверный ключ имеет приоритет. Не используйте общий компьютер.</p>' +
       '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">' +
         '<label style="display:grid;gap:5px;font-size:12px;color:var(--muted)">Server ID' +
-          '<input type="number" id="rArrowServerId" min="1" step="1" value="' + esc(rArrowConfig.serverId) + '" style="min-width:120px"></label>' +
-        '<button type="button" class="btn btn-outline" id="saveRArrowConfig">Сохранить настройки</button>' +
+          '<input type="number" id="rArrowServerId" min="1" step="1" value="' + esc(rArrowConfig.serverId) + '" style="min-width:100px"></label>' +
+        '<label style="display:grid;gap:5px;font-size:12px;color:var(--muted)">API-ключ r-arrow' +
+          '<input type="password" id="rArrowToken" maxlength="2048" autocomplete="new-password" placeholder="' +
+            (rArrowConfig.hasToken ? 'Ключ сохранён; пустое поле оставит его без изменений' : 'Введите API-ключ') +
+            '" style="min-width:220px"></label>' +
+        '<button type="button" class="btn btn-outline" id="saveRArrowConfig">Сохранить ключ</button>' +
         '<button type="button" class="btn btn-primary" id="syncRArrow">Синхронизировать с r-arrow</button>' +
       '</div></div>' : '') +
     '<div class="ls-toolbar glass" style="flex-direction:row;align-items:center;flex-wrap:wrap;gap:12px">' +
@@ -2385,8 +2421,20 @@ function renderAllUsers(root) {
       if (!hasFullAccess()) return;
       const serverId = $('#rArrowServerId')?.value.trim() || '';
       if (!/^[1-9]\d*$/.test(serverId)) return toast('Server ID должен быть положительным целым числом.', 'err');
-      if (!saveRArrowConfig({ serverId })) return;
-      toast('Server ID сохранён в localStorage этого браузера.', 'ok');
+      const tokenInput = $('#rArrowToken');
+      const token = tokenInput?.value.trim() || '';
+      const hadSavedToken = Boolean(getRArrowToken());
+      if (!saveRArrowConfig({ serverId, apiToken: token })) return;
+      if (tokenInput) {
+        tokenInput.value = '';
+        tokenInput.placeholder = 'Ключ сохранён; пустое поле оставит его без изменений';
+      }
+      toast(token
+        ? 'API-ключ и Server ID сохранены в localStorage этого браузера.'
+        : hadSavedToken
+          ? 'Server ID сохранён; ранее сохранённый ключ не изменён.'
+          : 'Server ID сохранён; API-ключ должен быть настроен в Netlify или сохранён здесь.',
+        token || hadSavedToken ? 'ok' : 'info');
     });
     $('#syncRArrow')?.addEventListener('click', () => syncRArrowSocial(root));
     if (rArrowConfig.serverId) {
@@ -2411,7 +2459,7 @@ async function syncRArrowSocial(root, silent = false) {
     const params = new URLSearchParams({ action: 'social', server_id: serverId, per_page: '100' });
     const response = await fetch('/.netlify/functions/r-arrow?' + params.toString(), {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: getRArrowProxyHeaders(),
       cache: 'no-store'
     });
     const payload = await response.json();
@@ -2436,8 +2484,9 @@ async function syncRArrowSocial(root, silent = false) {
 
     const portalUsers = getAllApprovedUsers();
     const usersByNick = new Map(portalUsers.map(user => [user.nick.trim().toLowerCase(), user]));
-    let matched = 0;
-    let updated = 0;
+    const updatedUsers = new Set();
+    const discordUpdatedUsers = new Set();
+    const vkUpdatedUsers = new Set();
     let failed = 0;
     for (const leader of leaders) {
       if (!leader || typeof leader !== 'object' ||
@@ -2445,7 +2494,6 @@ async function syncRArrowSocial(root, silent = false) {
       const nickname = typeof leader.nickname === 'string' ? leader.nickname.trim().toLowerCase() : '';
       const user = usersByNick.get(nickname);
       if (!user) continue;
-      matched++;
 
       const contacts = {};
       if (leader.discord_id !== undefined && leader.discord_id !== null) {
@@ -2465,17 +2513,24 @@ async function syncRArrowSocial(root, silent = false) {
       if (fraction !== undefined && fraction !== null) {
         contacts.fraction = clip(String(fraction).trim(), 100);
       }
-      const changed = Object.keys(contacts).some(key => String(user[key] || '') !== String(contacts[key] || ''));
-      if (!changed) continue;
+      const changedFields = Object.keys(contacts)
+        .filter(key => String(user[key] || '') !== String(contacts[key] || ''));
+      if (!changedFields.length) continue;
       const latest = DB.get('accessRequests', []);
       const target = latest.find(item => item && String(item.id) === String(user.id));
-      if (target) Object.assign(target, contacts);
+      if (!target) continue;
+      Object.assign(target, contacts);
       if (await DB.set('accessRequests', latest) === false) { failed++; continue; }
-      updated++;
+      const userId = String(user.id);
+      updatedUsers.add(userId);
+      if (changedFields.includes('discord_id')) discordUpdatedUsers.add(userId);
+      if (changedFields.includes('vk_url')) vkUpdatedUsers.add(userId);
     }
     if (root.isConnected && root.querySelector('#allUsersBody')) paintAllUsers(root);
-    const summary = 'Синхронизация завершена: обновлено ' + updated + ' из ' + matched + ' совпавших пользователей' +
-      (failed ? ', ошибок сохранения: ' + failed + '.' : '.');
+    const summary = 'Получено руководителей: ' + leaders.length +
+      '. Обновлены контакты у ' + updatedUsers.size + ' участников (Discord: ' +
+      discordUpdatedUsers.size + ', ВКонтакте: ' + vkUpdatedUsers.size + ')' +
+      (failed ? '; ошибок сохранения: ' + failed + '.' : '.');
     if (failed) {
       console.error('[r-arrow] ' + summary);
       toast(summary + ' Проверьте доступность Firebase.', 'err');

@@ -28,10 +28,16 @@ exports.handler = async event => {
     return jsonResponse(405, { error: 'Method not allowed' });
   }
 
-  const token = process.env.R_ARROW_TOKEN;
+  const headers = event.headers || {};
+  const environmentToken = String(process.env.R_ARROW_TOKEN || '').trim();
+  const requestToken = String(headers['x-r-arrow-token'] || headers['X-R-Arrow-Token'] || '').trim();
+  if (requestToken.length > 2048) {
+    return jsonResponse(400, { error: 'X-R-Arrow-Token is too long' });
+  }
+  const token = environmentToken || requestToken;
   if (!token) {
-    console.error('[r-arrow] Required Netlify environment variable R_ARROW_TOKEN is not set.');
-    return jsonResponse(503, { error: 'r-arrow API is not configured on the server' });
+    console.error('[r-arrow] No API token was configured in R_ARROW_TOKEN or X-R-Arrow-Token.');
+    return jsonResponse(503, { error: 'r-arrow API token is not configured' });
   }
 
   const params = event.queryStringParameters || {};

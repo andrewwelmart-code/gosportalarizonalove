@@ -66,7 +66,7 @@ npm run preview    # предпросмотр production-сборки
 
 Для синхронизации r-arrow и автоматической проверки доступа сайт необходимо развернуть на Netlify: GitHub Pages публикует только статические файлы и не обслуживает serverless-функции. Конфигурация сборки (`netlify.toml`) указывает `dist` как каталог публикации и `netlify/functions` как каталог функций.
 
-В настройках Netlify откройте **Site configuration → Environment variables**, добавьте `R_ARROW_TOKEN` со значением API-токена и повторно разверните сайт. Токен используется только серверной функцией `/.netlify/functions/r-arrow` и не передаётся в браузер. Локально функции можно запускать через Netlify CLI (`netlify dev`), задав `R_ARROW_TOKEN` в локальном окружении.
+Токен можно задать на сервере Netlify через **Site configuration → Environment variables** (`R_ARROW_TOKEN`) либо сохранить в панели «Весь список» под аккаунтом с полным доступом. Браузерный ключ хранится открытым текстом в `localStorage` этого браузера (`gosPortal_rArrowToken`) и передаётся прокси в заголовке `X-R-Arrow-Token`; используйте его только на доверенном устройстве. Если задан `R_ARROW_TOKEN`, серверный ключ имеет приоритет. `Server ID` хранится отдельно в `gosPortal_rArrowServerId`. Локально функции можно запускать через Netlify CLI (`netlify dev`), задав `R_ARROW_TOKEN` в локальном окружении.
 
 ## Безопасность
 
