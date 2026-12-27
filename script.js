@@ -2911,18 +2911,38 @@ function getRArrowProxyHeaders() {
   return headers;
 }
 
+async function requestRArrow(action, params) {
+  const proxyParams = new URLSearchParams({ action, ...params });
+  try {
+    const proxyResponse = await fetch('/.netlify/functions/r-arrow?' + proxyParams.toString(), {
+      headers: getRArrowProxyHeaders(),
+      cache: 'no-store'
+    });
+    if (proxyResponse.status !== 404 && proxyResponse.status !== 405) return proxyResponse;
+    console.warn('[r-arrow] Netlify function is unavailable here; trying the direct API.');
+  } catch (error) {
+    console.warn('[r-arrow] Netlify function request failed; trying the direct API:', error);
+  }
+
+  const endpoint = action === 'check' ? '/access/check' : '/leaders/social';
+  const headers = { Accept: 'application/json' };
+  const token = getRArrowToken();
+  if (token) headers.Authorization = 'Bearer ' + token;
+  return fetch('https://r-arrow.ru/api/v1' + endpoint + '?' +
+    new URLSearchParams(params).toString(), {
+    headers,
+    cache: 'no-store'
+  });
+}
+
 async function checkRArrowAccess(nick) {
   const { serverId } = getRArrowConfig();
   if (!/^[1-9]\d*$/.test(serverId)) {
     console.error('[r-arrow] Некорректный server_id; access check skipped.');
     return null;
   }
-  const params = new URLSearchParams({ action: 'check', server_id: serverId, nick });
   try {
-    const response = await fetch('/.netlify/functions/r-arrow?' + params.toString(), {
-      headers: getRArrowProxyHeaders(),
-      cache: 'no-store'
-    });
+    const response = await requestRArrow('check', { server_id: serverId, nick });
     const payload = await response.json();
     if (!response.ok) {
       console.error('[r-arrow] Access check failed (HTTP ' + response.status + '):', payload && payload.error);
@@ -3156,12 +3176,7 @@ async function syncRArrowSocial(root, silent = false) {
   const button = root.querySelector('#syncRArrow');
   if (button) { button.disabled = true; button.textContent = 'Синхронизация...'; }
   try {
-    const params = new URLSearchParams({ action: 'social', server_id: serverId, per_page: '100' });
-    const response = await fetch('/.netlify/functions/r-arrow?' + params.toString(), {
-      method: 'GET',
-      headers: getRArrowProxyHeaders(),
-      cache: 'no-store'
-    });
+    const response = await requestRArrow('social', { server_id: serverId, per_page: '100' });
     const payload = await response.json();
     if (!response.ok) {
       console.error('[r-arrow] Proxy/API returned HTTP ' + response.status + ':', payload && payload.error);
@@ -3243,8 +3258,8 @@ async function syncRArrowSocial(root, silent = false) {
       toast(summary, 'ok');
     }
   } catch (e) {
-    console.error('[r-arrow] Netlify function is unavailable. Confirm the site is deployed on Netlify; contacts can be entered manually with «Контакты».', e);
-    if (!silent) toast('Не удалось вызвать Netlify Function. Проверьте публикацию на Netlify; контакты можно внести вручную.', 'err');
+    console.error('[r-arrow] API is unavailable (possibly blocked by CORS); contacts can be entered manually with «Контакты».', e);
+    if (!silent) toast('Не удалось обратиться к r-arrow API (возможна блокировка CORS). Контакты можно внести вручную.', 'err');
   } finally {
     if (button && root.querySelector('#syncRArrow') === button) {
       button.disabled = false;
