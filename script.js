@@ -147,7 +147,7 @@ const CLOUD_KEYS = Object.freeze([
   'accessRequests', 'helpRequests', 'lawsuits', 'checks', 'checkReports',
   'weeklyReports', 'orgQuestions',
   'judges', 'insp', 'admins', 'announcements', 'chatTickets', 'strikeTasks',
-  'logs', 'nextIds'
+  'revokedUsers', 'logs', 'nextIds'
 ]);
 const CLOUD_ROOT_URL = 'https://arizona-gos-portal-default-rtdb.firebaseio.com/portalData';
 const CLOUD_ARRAY_KEYS = CLOUD_KEYS.filter(key => key !== 'announcements' && key !== 'nextIds');
@@ -198,6 +198,7 @@ const SEED = {
   ],
   strikeTasks: [],
   helpRequests: [],
+  revokedUsers: [],
   checkReports: [],
   weeklyReports: [],
   lawsuits: [
@@ -352,6 +353,88 @@ function openModal(html, extraClass) {
   root.onclick = e => { if (e.target === root) closeModal(); };
 }
 function closeModal() { $('#modalRoot').classList.add('hidden'); $('#modalRoot').innerHTML = ''; }
+
+function confirmModal(message) {
+  return new Promise(resolve => {
+    const root = $('#modalRoot');
+    let settled = false;
+    const finish = confirmed => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown);
+      closeModal();
+      root.onclick = null;
+      resolve(confirmed);
+    };
+    const onKeyDown = event => {
+      if (event.key === 'Escape') finish(false);
+    };
+    openModal(
+      '<h3>Подтвердите действие</h3>' +
+      '<p class="modal-sub" style="white-space:pre-wrap">' + esc(message) + '</p>' +
+      '<div class="modal-actions">' +
+        '<button type="button" class="btn btn-outline" id="confirmModalCancel">Отмена</button>' +
+        '<button type="button" class="btn btn-danger" id="confirmModalAccept">Подтвердить</button>' +
+      '</div>',
+      'confirm-modal'
+    );
+    root.onclick = event => { if (event.target === root) finish(false); };
+    root.querySelector('#confirmModalCancel').addEventListener('click', () => finish(false));
+    root.querySelector('#confirmModalAccept').addEventListener('click', () => finish(true));
+    document.addEventListener('keydown', onKeyDown);
+    root.querySelector('#confirmModalCancel').focus();
+  });
+}
+
+function isRevokedUser(nick) {
+  const normalizedNick = String(nick || '').trim().toLowerCase();
+  return (DB.get('revokedUsers', []) || []).some(item =>
+    typeof item === 'string' && item.trim().toLowerCase() === normalizedNick);
+}
+
+async function addRevokedUser(nick) {
+  const cleanNick = String(nick || '').trim();
+  if (!cleanNick) return false;
+  const revoked = DB.get('revokedUsers', []);
+  if (revoked.some(item => typeof item === 'string' && item.trim().toLowerCase() === cleanNick.toLowerCase())) {
+    return true;
+  }
+  revoked.push(cleanNick);
+  return (await DB.set('revokedUsers', revoked)) !== false;
+}
+
+async function clearRevokedUser(nick) {
+  const normalizedNick = String(nick || '').trim().toLowerCase();
+  const revoked = DB.get('revokedUsers', []);
+  const updated = revoked.filter(item =>
+    typeof item !== 'string' || item.trim().toLowerCase() !== normalizedNick);
+  if (updated.length === revoked.length) return true;
+  return (await DB.set('revokedUsers', updated)) !== false;
+}
+
+async function pruneRevokedUsersFromPortal() {
+  const revokedNicks = new Set((DB.get('revokedUsers', []) || [])
+    .filter(nick => typeof nick === 'string')
+    .map(nick => nick.trim().toLowerCase()));
+  if (!revokedNicks.size) return { changed: false, saved: true };
+  const requests = DB.get('accessRequests', []);
+  const updated = requests.filter(request =>
+    !request || typeof request.nick !== 'string' ||
+    !revokedNicks.has(request.nick.trim().toLowerCase()));
+  let changed = updated.length !== requests.length;
+  let saved = true;
+  if (changed && (await DB.set('accessRequests', updated)) === false) saved = false;
+  for (const key of ['judges', 'insp', 'admins']) {
+    const roster = DB.get(key, []);
+    const filtered = roster.filter(person =>
+      !person || typeof person.nick !== 'string' ||
+      !revokedNicks.has(person.nick.trim().toLowerCase()));
+    if (filtered.length === roster.length) continue;
+    changed = true;
+    if ((await DB.set(key, filtered)) === false) saved = false;
+  }
+  return { changed, saved };
+}
 
 function icon(paths) {
   return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + paths + '</svg>';
@@ -614,6 +697,10 @@ function initAuthScreen() {
       // Разрешаем сразу повторить попытку, не дожидаясь 30-секундного кулдауна.
       localStorage.removeItem('gosPortal_cooldown_access');
       return;
+    }
+    if (!(await clearRevokedUser(nick))) {
+      console.error('[Access] Новая заявка сохранена, но не удалось удалить ' + nick + ' из revokedUsers в Firebase.');
+      toast('Заявка сохранена, но не удалось снять блокировку r-arrow. Проверьте соединение с Firebase.', 'err');
     }
     if (autoApproved) {
       const rosterSynced = (await syncUserToRoleList(newReq)).ok;
@@ -1248,7 +1335,7 @@ function importBackup(file) {
   }
   const reader = new FileReader();
   reader.onerror = () => toast('Не удалось прочитать файл. Нужен JSON-экспорт портала.', 'err');
-  reader.onload = () => {
+  reader.onload = async () => {
     if (!hasFullAccess()) return;
     let parsed;
     try { parsed = JSON.parse(String(reader.result || '')); }
@@ -1256,7 +1343,7 @@ function importBackup(file) {
     const checked = validateBackupPayload(parsed);
     if (!checked.ok) return toast(checked.error, 'err');
     const data = checked.data;
-    if (!confirm('Текущие шаблоны, графики, списки и заявки будут заменены данными из файла. Продолжить?')) return;
+    if (!await confirmModal('Текущие шаблоны, графики, списки и заявки будут заменены данными из файла. Продолжить?')) return;
     BACKUP_KEYS.forEach(key => { if (data[key] !== undefined) DB.set(key, data[key]); });
     // Гарантируем наличие аккаунта создателя (Samuel_Sung, «След. ЦА») даже в старых резервных копиях
     ensureSeedAccounts();
@@ -1349,9 +1436,9 @@ function renderLawsuits(root, _section, keepFocus) {
       const l = (DB.get('lawsuits', []) || []).find(x => x.id == id);
       lawsuitModal(l);
     });
-    item.querySelector('.del-ls')?.addEventListener('click', () => {
+    item.querySelector('.del-ls')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      if (!confirm('Удалить шаблон?')) return;
+      if (!await confirmModal('Удалить шаблон?')) return;
       DB.set('lawsuits', (DB.get('lawsuits', []) || []).filter(x => x.id != id));
       toast('Шаблон удалён', 'ok'); renderLawsuits(root);
     });
@@ -1498,9 +1585,9 @@ function renderOrgQuestions(root, _section, keepFocus) {
       const item = (DB.get('orgQuestions', []) || []).find(x => x.id == id);
       orgQuestionModal(item);
     });
-    card.querySelector('.del-oq')?.addEventListener('click', () => {
+    card.querySelector('.del-oq')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      if (!confirm('Удалить вопрос?')) return;
+      if (!await confirmModal('Удалить вопрос?')) return;
       DB.set('orgQuestions', (DB.get('orgQuestions', []) || []).filter(x => x.id != id));
       toast('Вопрос удалён', 'ok'); renderOrgQuestions(root);
     });
@@ -1603,9 +1690,9 @@ function renderChecks(root) {
     tr.querySelector('.edit-check')?.addEventListener('click', () => {
       checkModal(DB.get('checks', []).find(x => x.id === id));
     });
-    tr.querySelector('.del-check')?.addEventListener('click', () => {
+    tr.querySelector('.del-check')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      if (!confirm('Удалить строку графика?')) return;
+      if (!await confirmModal('Удалить строку графика?')) return;
       const list = DB.get('checks', []);
       const row = list.find(x => x.id === id);
       DB.set('checks', list.filter(x => x.id !== id));
@@ -1804,6 +1891,7 @@ function renderCheckReports(root) {
     const reports = latest.filter(item =>
       item && item.kind === 'report' && item.weekStart === currentPeriod.start);
     if (!reports.length) return toast('На этой неделе пока нет отчётов для архива.', 'info');
+    if (!await confirmModal('Перенести все отчёты за неделю ' + currentPeriod.label + ' в архив и очистить текущий список?')) return;
     const archive = {
       kind: 'archive',
       id: reportId('check-archive'),
@@ -2215,7 +2303,7 @@ async function syncApprovedUsersToRoleLists(users = DB.get('accessRequests', [])
   const previousNextIds = JSON.stringify(DB.get('nextIds', { ...SEED.nextIds }));
   const changedSections = new Set();
   const approved = Array.isArray(users) ? users.filter(user =>
-    user && user.status === 'approved') : [];
+    user && user.status === 'approved' && !isRevokedUser(user.nick)) : [];
   for (const user of approved) {
     const result = await syncUserToRoleList(user, false);
     if (!result.ok) return false;
@@ -2267,7 +2355,7 @@ function renderStaff(root, section) {
     });
     card.querySelector('.del-p')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      if (!confirm('Удалить сотрудника из списка?')) return;
+      if (!await confirmModal('Удалить сотрудника из списка?')) return;
       const list = DB.get(section);
       const person = list.find(x => x.id === id);
       const updated = list.filter(x => x.id !== id);
@@ -2682,7 +2770,7 @@ function renderStrikeTasks(root) {
       if (!hasFullAccess()) return;
       const current = DB.get('strikeTasks', []).find(item => String(item.id) === String(id));
       if (!current || current.status !== 'Выполнено') return toast('Удалять можно только закрытые запросы.', 'err');
-      if (!confirm('Удалить закрытый запрос ' + current.authorNick + '?')) return;
+      if (!await confirmModal('Удалить закрытый запрос ' + current.authorNick + '?')) return;
       if (await DB.set('strikeTasks', DB.get('strikeTasks', [])
         .filter(item => String(item.id) !== String(id))) === false) return;
       logAction('Удалил закрытый запрос на снятие выговора: ' + current.authorNick);
@@ -3054,6 +3142,9 @@ async function syncRArrowSocial(root, silent = false) {
 
     const portalUsers = getAllApprovedUsers();
     const usersByNick = new Map(portalUsers.map(user => [user.nick.trim().toLowerCase(), user]));
+    const revokedNicks = new Set((DB.get('revokedUsers', []) || [])
+      .filter(nick => typeof nick === 'string')
+      .map(nick => nick.trim().toLowerCase()));
     const updatedUsers = new Set();
     const discordUpdatedUsers = new Set();
     const vkUpdatedUsers = new Set();
@@ -3062,6 +3153,7 @@ async function syncRArrowSocial(root, silent = false) {
       if (!leader || typeof leader !== 'object' ||
           leader.active === false || leader.is_active === false || leader.disabled === true) continue;
       const nickname = typeof leader.nickname === 'string' ? leader.nickname.trim().toLowerCase() : '';
+      if (!nickname || revokedNicks.has(nickname)) continue;
       const user = usersByNick.get(nickname);
       if (!user) continue;
 
@@ -3175,13 +3267,23 @@ async function revokeUserAccess(id) {
   if (state.user && state.user.nick.toLowerCase() === user.nick.toLowerCase()) {
     return toast('Нельзя отозвать доступ у собственного аккаунта', 'err');
   }
-  if (!confirm('Отозвать доступ у ' + user.nick + '? Аккаунт будет удалён из списка пользователей и Firebase.')) return;
+  if (!await confirmModal('Отозвать доступ у ' + user.nick + '? Аккаунт будет удалён из портала и добавлен в список исключений r-arrow.')) return;
   const latest = DB.get('accessRequests', []);
-  if (await DB.set('accessRequests', latest.filter(x => !x || String(x.id) !== String(user.id))) === false) return;
-  const rostersSynced = (await removeUserFromRoleRosters(user.nick)).saved;
+  const normalizedNick = user.nick.toLowerCase();
+  const updatedRequests = latest.filter(x =>
+    !x || typeof x.nick !== 'string' || x.nick.toLowerCase() !== normalizedNick);
+  const [accessSaved, rosterResult, revokedSaved] = await Promise.all([
+    DB.set('accessRequests', updatedRequests),
+    removeUserFromRoleRosters(user.nick),
+    addRevokedUser(user.nick)
+  ]);
+  const fullySaved = accessSaved !== false && rosterResult.saved && revokedSaved;
   logAction('Отозвал доступ: ' + user.nick + ' (' + user.role + ')');
-  if (!rostersSynced) logAction('Не удалось полностью удалить ' + user.nick + ' из списков должностей');
-  toast(rostersSynced ? 'Доступ пользователя ' + user.nick + ' отозван' : 'Доступ отозван, но списки должностей обновлены не полностью', rostersSynced ? 'ok' : 'err');
+  if (!fullySaved) logAction('Не удалось полностью синхронизировать отзыв доступа ' + user.nick + ' с Firebase');
+  toast(fullySaved
+    ? 'Доступ пользователя ' + user.nick + ' отозван, добавлен в исключения и удалён из Firebase'
+    : 'Не все данные удалось сохранить в Firebase. Проверьте соединение и повторите отзыв доступа.',
+  fullySaved ? 'ok' : 'err');
   render();
 }
 
@@ -3500,6 +3602,14 @@ function createCloudSync() {
       }
 
       ready = true;
+      const revokedPrune = await pruneRevokedUsersFromPortal();
+      if (revokedPrune.changed) {
+        accessRequestsChanged = true;
+        changed = true;
+      }
+      if (!revokedPrune.saved) {
+        console.error('[Firebase] Не удалось удалить заблокированные аккаунты из accessRequests.');
+      }
       const seedAccountsChanged = ensureSeedAccounts();
       changed = seedAccountsChanged || changed;
       if (!roleListsInitialized || accessRequestsChanged || seedAccountsChanged) {
