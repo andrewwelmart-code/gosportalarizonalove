@@ -319,7 +319,7 @@ function normalizeUser(raw) {
   const nick = typeof raw.nick === 'string' ? raw.nick.trim() : '';
   const role = typeof raw.role === 'string' ? raw.role : '';
   const roleInfo = ROLES.find(r => r.name === role);
-  if (!roleInfo) return null;
+  if (!roleInfo || isRevokedUser(nick)) return null;
   const exp = Date.now() + SESSION_TTL_MS;
   // Сессия Основателя открывается мастер-паролем.
   if (raw.founder === true && nick === 'Founder' && role === 'Куратор ГОС') {
@@ -392,24 +392,17 @@ function isRevokedUser(nick) {
     typeof item === 'string' && item.trim().toLowerCase() === normalizedNick);
 }
 
-async function addRevokedUser(nick) {
-  const cleanNick = String(nick || '').trim();
-  if (!cleanNick) return false;
-  const revoked = DB.get('revokedUsers', []);
-  if (revoked.some(item => typeof item === 'string' && item.trim().toLowerCase() === cleanNick.toLowerCase())) {
-    return true;
-  }
-  revoked.push(cleanNick);
-  return (await DB.set('revokedUsers', revoked)) !== false;
-}
-
 async function clearRevokedUser(nick) {
   const normalizedNick = String(nick || '').trim().toLowerCase();
   const revoked = DB.get('revokedUsers', []);
   const updated = revoked.filter(item =>
     typeof item !== 'string' || item.trim().toLowerCase() !== normalizedNick);
   if (updated.length === revoked.length) return true;
-  return (await DB.set('revokedUsers', updated)) !== false;
+  if (await DB.set('revokedUsers', updated) !== false) return true;
+  if (await DB.set('revokedUsers', revoked) === false) {
+    console.error('[Access] Не удалось восстановить блокировку ' + nick + ' в Firebase.');
+  }
+  return false;
 }
 
 async function pruneRevokedUsersFromPortal() {
@@ -420,7 +413,7 @@ async function pruneRevokedUsersFromPortal() {
   const requests = DB.get('accessRequests', []);
   const updated = requests.filter(request =>
     !request || typeof request.nick !== 'string' ||
-    !revokedNicks.has(request.nick.trim().toLowerCase()));
+    request.status !== 'approved' || !revokedNicks.has(request.nick.trim().toLowerCase()));
   let changed = updated.length !== requests.length;
   let saved = true;
   if (changed && (await DB.set('accessRequests', updated)) === false) saved = false;
@@ -434,6 +427,36 @@ async function pruneRevokedUsersFromPortal() {
     if ((await DB.set(key, filtered)) === false) saved = false;
   }
   return { changed, saved };
+}
+
+async function removeUserEverywhere(nick) {
+  const cleanNick = String(nick || '').trim();
+  const normalizedNick = cleanNick.toLowerCase();
+  if (!normalizedNick) return { ok: false };
+
+  const matchesNick = item => item && typeof item.nick === 'string' &&
+    item.nick.trim().toLowerCase() === normalizedNick;
+  const updates = {
+    accessRequests: DB.get('accessRequests', []).filter(item => !matchesNick(item)),
+    judges: DB.get('judges', []).filter(item => !matchesNick(item)),
+    insp: DB.get('insp', []).filter(item => !matchesNick(item)),
+    admins: DB.get('admins', []).filter(item => !matchesNick(item))
+  };
+  const revokedUsers = DB.get('revokedUsers', []);
+  if (!revokedUsers.some(item =>
+    typeof item === 'string' && item.trim().toLowerCase() === normalizedNick)) {
+    revokedUsers.push(cleanNick);
+  }
+
+  const writes = [
+    ...Object.entries(updates).map(([key, value]) => DB.set(key, value)),
+    DB.set('revokedUsers', revokedUsers)
+  ];
+  render();
+  const results = await Promise.all(writes);
+  const ok = results.every(result => result !== false);
+  if (!ok) console.error('[Access] Не удалось полностью удалить ' + cleanNick + ' из Firebase.');
+  return { ok };
 }
 
 function icon(paths) {
@@ -698,11 +721,17 @@ function initAuthScreen() {
       localStorage.removeItem('gosPortal_cooldown_access');
       return;
     }
-    if (!(await clearRevokedUser(nick))) {
-      console.error('[Access] Новая заявка сохранена, но не удалось удалить ' + nick + ' из revokedUsers в Firebase.');
-      toast('Заявка сохранена, но не удалось снять блокировку r-arrow. Проверьте соединение с Firebase.', 'err');
-    }
     if (autoApproved) {
+      if (!(await clearRevokedUser(nick))) {
+        const requests = DB.get('accessRequests', []);
+        const savedRequest = requests.find(request => String(request.id) === String(newReq.id));
+        if (savedRequest) {
+          savedRequest.status = 'pending';
+          await DB.set('accessRequests', requests);
+        }
+        console.error('[Access] Автоодобренная заявка сохранена, но не удалось снять блокировку ' + nick + '.');
+        return toast('Заявка сохранена для ручной проверки, но не удалось снять блокировку.', 'err');
+      }
       const rosterSynced = (await syncUserToRoleList(newReq)).ok;
       if (enterApp({ nick, role })) {
         toast(rosterSynced
@@ -876,6 +905,7 @@ function checkPendingLogin() {
   if (!pendingScreen || pendingScreen.classList.contains('hidden')) return false;
   const pending = getPendingLogin();
   if (!pending) return false;
+  if (isRevokedUser(pending.nick)) return false;
 
   const reqs = DB.get('accessRequests', []);
   if (!Array.isArray(reqs)) return false;
@@ -2234,20 +2264,6 @@ function rosterSectionForRole(role) {
   return null;
 }
 
-async function removeUserFromRoleRosters(nick) {
-  const normalizedNick = String(nick || '').toLowerCase();
-  const removed = {};
-  const writes = ROLE_ROSTER_SECTIONS.map(section => {
-    const people = DB.get(section, []);
-    removed[section] = people.filter(person =>
-      person && typeof person.nick === 'string' && person.nick.toLowerCase() === normalizedNick);
-    return DB.set(section, people.filter(person =>
-      !person || typeof person.nick !== 'string' || person.nick.toLowerCase() !== normalizedNick));
-  });
-  const results = await Promise.all(writes);
-  return { removed, saved: results.every(result => result !== false) };
-}
-
 async function syncUserToRoleList(userObj, persist = true) {
   if (!userObj || userObj.status !== 'approved' ||
       typeof userObj.nick !== 'string' || !userObj.nick.trim()) {
@@ -2255,6 +2271,9 @@ async function syncUserToRoleList(userObj, persist = true) {
   }
 
   const normalizedNick = userObj.nick.trim().toLowerCase();
+  if (isRevokedUser(normalizedNick)) {
+    return { ok: false, changed: false, sections: [] };
+  }
   const previousLists = Object.fromEntries(ROLE_ROSTER_SECTIONS.map(section =>
     [section, DB.get(section, [])]));
   const previousCards = ROLE_ROSTER_SECTIONS
@@ -2355,13 +2374,13 @@ function renderStaff(root, section) {
     });
     card.querySelector('.del-p')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      if (!await confirmModal('Удалить сотрудника из списка?')) return;
-      const list = DB.get(section);
-      const person = list.find(x => x.id === id);
-      const updated = list.filter(x => x.id !== id);
-      if (await DB.set(section, updated) === false) return;
-      if (person) logAction('Удалил запись из списка «' + cfg.title + '»: ' + person.nick);
-      toast('Удалено', 'ok'); renderStaff(root, section);
+      const person = DB.get(section).find(x => x.id === id);
+      if (!person) return toast('Сотрудник не найден', 'err');
+      if (!await confirmModal('Полностью удалить ' + person.nick + ' из портала и Firebase? Доступ будет отозван во всех списках.')) return;
+      logAction('Полностью удалил пользователя из списка «' + cfg.title + '»: ' + person.nick);
+      const result = await removeUserEverywhere(person.nick);
+      toast(result.ok ? 'Доступ отозван, пользователь удалён из всех списков' : 'Удаление выполнено локально, но не все данные сохранены в Firebase',
+        result.ok ? 'ok' : 'err');
     });
   });
 }
@@ -2469,6 +2488,18 @@ async function setReqStatus(id, status, root, role) {
   target.status = status;
   if (status === 'approved') target.role = approvedRole;
   if (await DB.set('accessRequests', latest) === false) return;
+  if (status === 'approved' && !(await clearRevokedUser(target.nick))) {
+    const currentRequests = DB.get('accessRequests', []);
+    const currentTarget = currentRequests.find(item => String(item.id) === String(id));
+    if (currentTarget) {
+      currentTarget.status = 'pending';
+      await DB.set('accessRequests', currentRequests);
+    }
+    toast('Не удалось снять блокировку пользователя в Firebase. Заявка оставлена на рассмотрении.', 'err');
+    renderAccessRequests(root);
+    updateNavBadges();
+    return;
+  }
   const rosterSynced = status === 'approved'
     ? (await syncUserToRoleList(target)).ok
     : true;
@@ -2799,7 +2830,8 @@ function isSeedAccountRecord(r) {
 
 function getAllApprovedUsers() {
   return (DB.get('accessRequests', []) || [])
-    .filter(r => r && typeof r === 'object' && r.status === 'approved' && typeof r.nick === 'string')
+    .filter(r => r && typeof r === 'object' && r.status === 'approved' &&
+      typeof r.nick === 'string' && !isRevokedUser(r.nick))
     .slice()
     .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0));
 }
@@ -3264,27 +3296,17 @@ async function revokeUserAccess(id) {
   const user = reqs.find(x => x && String(x.id) === String(id) && x.status === 'approved');
   if (!user) return toast('Пользователь не найден', 'err');
   if (isSeedAccountRecord(user)) return toast('Доступ защищённого аккаунта отозвать нельзя', 'err');
-  if (state.user && state.user.nick.toLowerCase() === user.nick.toLowerCase()) {
+  if (state.user && state.user.nick.trim().toLowerCase() === user.nick.trim().toLowerCase()) {
     return toast('Нельзя отозвать доступ у собственного аккаунта', 'err');
   }
-  if (!await confirmModal('Отозвать доступ у ' + user.nick + '? Аккаунт будет удалён из портала и добавлен в список исключений r-arrow.')) return;
-  const latest = DB.get('accessRequests', []);
-  const normalizedNick = user.nick.toLowerCase();
-  const updatedRequests = latest.filter(x =>
-    !x || typeof x.nick !== 'string' || x.nick.toLowerCase() !== normalizedNick);
-  const [accessSaved, rosterResult, revokedSaved] = await Promise.all([
-    DB.set('accessRequests', updatedRequests),
-    removeUserFromRoleRosters(user.nick),
-    addRevokedUser(user.nick)
-  ]);
-  const fullySaved = accessSaved !== false && rosterResult.saved && revokedSaved;
+  if (!await confirmModal('Отозвать доступ у ' + user.nick + '? Аккаунт будет удалён из всех списков и добавлен в исключения r-arrow.')) return;
   logAction('Отозвал доступ: ' + user.nick + ' (' + user.role + ')');
-  if (!fullySaved) logAction('Не удалось полностью синхронизировать отзыв доступа ' + user.nick + ' с Firebase');
-  toast(fullySaved
-    ? 'Доступ пользователя ' + user.nick + ' отозван, добавлен в исключения и удалён из Firebase'
-    : 'Не все данные удалось сохранить в Firebase. Проверьте соединение и повторите отзыв доступа.',
-  fullySaved ? 'ok' : 'err');
-  render();
+  const result = await removeUserEverywhere(user.nick);
+  if (!result.ok) logAction('Не удалось полностью синхронизировать отзыв доступа ' + user.nick + ' с Firebase');
+  toast(result.ok
+    ? 'Доступ пользователя ' + user.nick + ' отозван и удалён из всех списков'
+    : 'Пользователь удалён локально, но не все данные удалось сохранить в Firebase.',
+  result.ok ? 'ok' : 'err');
 }
 
 /* ============================  ПОМОЩЬ МОДЕРАЦИИ (ПАНЕЛЬ)  ============================ */
