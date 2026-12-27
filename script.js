@@ -2,13 +2,10 @@
    ГОС ПОРТАЛ — Arizona RP | script.js
    ============================================================================
    ХРАНЕНИЕ ДАННЫХ
-   - Облачные массивы accessRequests и strikeTasks синхронизируются с Firebase
-     Realtime Database:
-       PUT   /portalData/accessRequests/<id>.json  — новая заявка;
-       PATCH /portalData/accessRequests/<id>.json  — статус, роль и контакты;
-       PUT/PATCH/DELETE /portalData/strikeTasks/<id>.json — запросы заданий;
-       GET   /portalData/strikeTasks.json — опрос раз в 3 секунды.
-   - Остальные данные хранятся локально в localStorage.
+   - Все рабочие разделы синхронизируются с Firebase Realtime Database:
+       PUT /portalData/<section>.json — любое изменение раздела;
+       GET /portalData.json — полная сверка каждые 3 секунды.
+   - localStorage служит кэшем, авторитетное состояние берётся из Firebase.
    - localStorage также используется для сессии и защиты от перебора паролей.
    ============================================================================ */
 
@@ -143,12 +140,15 @@ const WEEK_DAYS = ['Понедельник','Вторник','Среда','Че�
 const CHECK_STATUSES = ['Запланирована','Проведяется','Проведена','Отменена'];
 
 /* ============================  СЛОЙ ХРАНЕНИЯ  ============================ */
-const CLOUD_KEYS = Object.freeze({
-  accessRequests: 'accessRequests',
-  strikeTasks: 'strikeTasks'
-});
+const CLOUD_KEYS = Object.freeze([
+  'accessRequests', 'helpRequests', 'lawsuits', 'checks', 'orgQuestions',
+  'judges', 'insp', 'admins', 'announcements', 'chatTickets', 'strikeTasks',
+  'logs', 'nextIds'
+]);
 const CLOUD_ROOT_URL = 'https://arizona-gos-portal-default-rtdb.firebaseio.com/portalData';
-const DB_ARRAY_KEYS = [...Object.values(CLOUD_KEYS), 'helpRequests', 'lawsuits', 'checks', 'orgQuestions', 'judges', 'insp', 'admins', 'chatTickets', 'logs'];
+const CLOUD_ARRAY_KEYS = CLOUD_KEYS.filter(key => key !== 'announcements' && key !== 'nextIds');
+const DB_ARRAY_KEYS = [...CLOUD_ARRAY_KEYS];
+let CLOUD_SYNC = null;
 function writeLocalData(key, value) {
   try {
     localStorage.setItem(DB_CONFIG.storagePrefix + key, JSON.stringify(value));
@@ -172,6 +172,7 @@ const DB = {
   },
   set(key, value) {
     writeLocalData(key, value);
+    if (CLOUD_KEYS.includes(key) && CLOUD_SYNC) return CLOUD_SYNC.write(key, value);
   }
 };
 
@@ -181,6 +182,7 @@ let state = {
   currentSection: 'dashboard',
   currentTicket: null
 };
+let pendingSessionRestore = null;
 
 const SEED = {
   accessRequests: [
@@ -539,6 +541,9 @@ function openFounderModal() {
   $('#cancelM').addEventListener('click', closeModal);
   $('#founderForm').addEventListener('submit', async e => {
     e.preventDefault();
+    if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
+      return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
+    }
     const password = $('#founderPassword').value;
     const btn = $('#founderSubmit');
     const err = $('#founderModalErr');
@@ -598,6 +603,9 @@ function initAuthScreen() {
 
   $('#applyForm').addEventListener('submit', async e => {
     e.preventDefault();
+    if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
+      return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
+    }
     const nick = clip($('#applyNick').value.trim(), 32);
     const password = $('#applyPassword').value;
     const role = $('#applyRole').value;
@@ -617,16 +625,13 @@ function initAuthScreen() {
     const autoApproved = Boolean(accessCheck && accessCheck.has_access === true && accessCheck.disabled === false);
     const now = Date.now();
     const newReq = { id: now, nick, role, passwordSalt, passwordHash, status: autoApproved ? 'approved' : 'pending', time: now };
-    // Отправляем в Firebase только новую заявку; при ошибке показываем её пользователю.
-    const sent = await REQUESTS_SYNC.createRequest(newReq);
-    if (!sent) {
+    const latest = DB.get('accessRequests', []);
+    latest.push(newReq);
+    if (await DB.set('accessRequests', latest) === false) {
       // Разрешаем сразу повторить попытку, не дожидаясь 30-секундного кулдауна.
       localStorage.removeItem('gosPortal_cooldown_access');
       return;
     }
-    const latest = DB.get('accessRequests', []);
-    latest.push(newReq);
-    DB.set('accessRequests', latest);
     if (autoApproved) {
       if (enterApp({ nick, role })) {
         toast('Доступ подтверждён через r-arrow. Добро пожаловать!', 'ok');
@@ -645,6 +650,9 @@ function initAuthScreen() {
 
   $('#loginForm').addEventListener('submit', async e => {
     e.preventDefault();
+    if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
+      return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
+    }
     const nick = clip($('#loginNick').value.trim(), 32);
     const password = $('#loginPassword').value;
     if (!NICK_PATTERN.test(nick)) return toast('Проверьте формат ника Nick_Name', 'err');
@@ -715,7 +723,11 @@ function initAuthScreen() {
   if (saved) {
     try {
       const user = normalizeUser(JSON.parse(saved));
-      if (user) { enterApp(user); return; }
+      if (user) {
+        if (CLOUD_SYNC && !CLOUD_SYNC.isReady()) pendingSessionRestore = user;
+        else enterApp(user);
+        return;
+      }
     } catch {}
     localStorage.removeItem('gosPortal_session');
   }
@@ -852,6 +864,7 @@ function enforceCurrentSession() {
 }
 
 function enterApp(rawUser) {
+  if (CLOUD_SYNC && !CLOUD_SYNC.isReady()) return false;
   const user = normalizeUser(rawUser);
   if (!user) {
     localStorage.removeItem('gosPortal_session');
@@ -937,7 +950,7 @@ function updateNavBadges() {
   if (!state.user) return;
   const reqList = DB.get('accessRequests', []);
   const helpList = DB.get('helpRequests', []);
-  const strikeTasks = DB.get(CLOUD_KEYS.strikeTasks, []);
+  const strikeTasks = DB.get('strikeTasks', []);
   const pendingCount = (Array.isArray(reqList) ? reqList : []).filter(r => r && r.status === 'pending').length;
   const helpCount = (Array.isArray(helpList) ? helpList : []).filter(h => h && h.status === 'open').length;
   const strikeTaskCount = (Array.isArray(strikeTasks) ? strikeTasks : []).filter(task =>
@@ -989,8 +1002,8 @@ function renderDashboard(root) {
   const pend = (Array.isArray(reqs) ? reqs : []).filter(r => r && r.status === 'pending').length;
   const editable = canEditAll();
   const announce = DB.get('announcements', '');
-  const dbModeBadge = '<div style="margin-top:8px"><span class="badge ok" title="Заявки на доступ синхронизируются с Firebase Realtime Database">Заявки на доступ: Firebase (облачная БД)</span>' +
-    '<p class="muted" style="font-size:12px;margin-top:6px">Заявки на доступ синхронизируются между устройствами через Firebase. Остальные разделы (справочники, графики, списки, чат, помощь, логи) хранятся локально в этом браузере.</p></div>';
+  const dbModeBadge = '<div style="margin-top:8px"><span class="badge ok" title="Рабочие разделы синхронизируются с Firebase Realtime Database">Портал: Firebase (облачная БД)</span>' +
+    '<p class="muted" style="font-size:12px;margin-top:6px">Все рабочие разделы синхронизируются между устройствами через Firebase. Локальное хранилище используется только как кэш.</p></div>';
   root.innerHTML =
     '<div class="page-head"><h2>Добро пожаловать, ' + esc(state.user.nick) + '</h2>' +
     '<p>Должность: <b style="color:var(--violet-2)">' + esc(state.user.role) + '</b></p>' + dbModeBadge + '</div>' +
@@ -1704,12 +1717,13 @@ function renderStaff(root, section) {
     card.querySelector('.edit-p')?.addEventListener('click', () => {
       personModal(section, roleOptions, DB.get(section).find(x => x.id === id));
     });
-    card.querySelector('.del-p')?.addEventListener('click', () => {
+    card.querySelector('.del-p')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
       if (!confirm('Удалить сотрудника из списка?')) return;
       const list = DB.get(section);
       const person = list.find(x => x.id === id);
-      DB.set(section, list.filter(x => x.id !== id));
+      const updated = list.filter(x => x.id !== id);
+      if (await DB.set(section, updated) === false) return;
       if (person) logAction('Удалил запись из списка «' + cfg.title + '»: ' + person.nick);
       toast('Удалено', 'ok'); renderStaff(root, section);
     });
@@ -1731,7 +1745,7 @@ function personModal(section, roleOptions, existing) {
     '<button type="submit" class="btn btn-primary">Сохранить</button></div></form>'
   );
   $('#cancelM').addEventListener('click', closeModal);
-  $('#pForm').addEventListener('submit', e => {
+  $('#pForm').addEventListener('submit', async e => {
     if (!hasFullAccess()) return;
     e.preventDefault();
     const list = DB.get(section, []);
@@ -1758,7 +1772,7 @@ function personModal(section, roleOptions, existing) {
       list.push({ id: nextId(section), ...data });
       logAction('Добавил запись в список «' + STAFF_CONFIG[section].title + '»: ' + data.nick);
     }
-    DB.set(section, list);
+    if (await DB.set(section, list) === false) return;
     closeModal(); toast('Сохранено', 'ok');
     renderStaff($('#mainContent'), section);
   });
@@ -1809,16 +1823,13 @@ async function setReqStatus(id, status, root, role) {
       return toast('У заявки нет корректного пароля. Отклоните её — пользователь сможет подать заявку заново.', 'err');
     }
   }
-  // Меняем только статус конкретной заявки в Firebase; при ошибке локальные данные не трогаем.
-  const updated = await REQUESTS_SYNC.updateStatus(id, status, status === 'approved' ? approvedRole : undefined);
-  if (!updated) return;
   const latest = DB.get('accessRequests', []);
   const target = latest.find(x => String(x.id) === String(id));
   if (target) {
     target.status = status;
     if (status === 'approved') target.role = approvedRole;
   }
-  DB.set('accessRequests', latest);
+  if (await DB.set('accessRequests', latest) === false) return;
   logAction((status === 'approved' ? 'Одобрил заявку: ' : 'Отклонил заявку: ') + r.nick + ' (' + (status === 'approved' ? approvedRole : r.role) + ')');
   toast(status === 'approved' ? 'Заявка одобрена' : 'Заявка отклонена', status === 'approved' ? 'ok' : 'info');
   renderAccessRequests(root);
@@ -1847,26 +1858,24 @@ function newStrikeTaskId() {
 }
 
 async function persistStrikeTask(id, updates) {
-  const task = DB.get(CLOUD_KEYS.strikeTasks, [])
+  const task = DB.get('strikeTasks', [])
     .find(item => item && String(item.id) === String(id));
   if (!task) {
     toast('Запрос задания не найден', 'err');
     return null;
   }
-  const saved = await STRIKE_TASKS_SYNC.update(id, updates);
-  if (!saved) return null;
-  const latest = DB.get(CLOUD_KEYS.strikeTasks, []);
+  const latest = DB.get('strikeTasks', []);
   const target = latest.find(item => item && String(item.id) === String(id));
   if (!target) {
     toast('Запрос был удалён до сохранения изменений.', 'err');
     return null;
   }
   Object.assign(target, updates);
-  DB.set(CLOUD_KEYS.strikeTasks, latest);
+  if (await DB.set('strikeTasks', latest) === false) return null;
   return target;
 }
 
-function removeOneStrikeFromStaff(nick) {
+async function removeOneStrikeFromStaff(nick) {
   const normalizedNick = String(nick || '').toLowerCase();
   for (const section of ['judges', 'admins']) {
     const people = DB.get(section, []);
@@ -1878,8 +1887,10 @@ function removeOneStrikeFromStaff(nick) {
     if (!person) continue;
     const previous = Math.max(0, Math.floor(Number(person.strikes) || 0));
     person.strikes = Math.max(0, previous - 1);
-    DB.set(section, people);
-    return { section, previous, remaining: person.strikes };
+    if (await DB.set(section, people) === false) {
+      return { section, previous, remaining: person.strikes, saved: false };
+    }
+    return { section, previous, remaining: person.strikes, saved: true };
   }
   return null;
 }
@@ -1888,7 +1899,7 @@ function renderStrikeTasks(root) {
   if (!hasAccess('strikeTasks')) return;
   const isFollower = hasFullAccess();
   const currentNick = state.user.nick.toLowerCase();
-  const storedTasks = DB.get(CLOUD_KEYS.strikeTasks, []);
+  const storedTasks = DB.get('strikeTasks', []);
   const ownTasks = (Array.isArray(storedTasks) ? storedTasks : [])
     .filter(task => task && typeof task.authorNick === 'string' &&
       (isFollower || task.authorNick.toLowerCase() === currentNick))
@@ -1992,13 +2003,12 @@ function renderStrikeTasks(root) {
       createdAt: now,
       updatedAt: now
     };
-    if (!await STRIKE_TASKS_SYNC.create(task)) {
+    const latest = DB.get('strikeTasks', []);
+    if (!latest.some(item => item && String(item.id) === String(task.id))) latest.push(task);
+    if (await DB.set('strikeTasks', latest) === false) {
       localStorage.removeItem('gosPortal_cooldown_strikeTask_' + task.authorNick.toLowerCase());
       return;
     }
-    const latest = DB.get(CLOUD_KEYS.strikeTasks, []);
-    if (!latest.some(item => item && String(item.id) === String(task.id))) latest.push(task);
-    DB.set(CLOUD_KEYS.strikeTasks, latest);
     logAction('Создал запрос задания на снятие выговора: ' + task.authorNick);
     toast('Запрос отправлен на рассмотрение.', 'ok');
     renderStrikeTasks(root);
@@ -2012,7 +2022,7 @@ function renderStrikeTasks(root) {
       if (!hasFullAccess()) return;
       const taskText = clip(card.querySelector('.strike-task-text').value.trim(), 2000);
       if (!taskText) return toast('Введите текст задания.', 'err');
-      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      const current = DB.get('strikeTasks', []).find(item => String(item.id) === String(id));
       if (!current || current.status !== 'На рассмотрении') return toast('Этот запрос уже изменён.', 'err');
       const now = Date.now();
       const saved = await persistStrikeTask(id, {
@@ -2032,7 +2042,7 @@ function renderStrikeTasks(root) {
     card.querySelector('.strike-proof-form')?.addEventListener('submit', async event => {
       event.preventDefault();
       if (!hasAccess('strikeTasks')) return;
-      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      const current = DB.get('strikeTasks', []).find(item => String(item.id) === String(id));
       if (!current || current.status !== 'Выполняется' ||
           current.authorNick.toLowerCase() !== state.user.nick.toLowerCase() ||
           current.proofReviewStatus === 'pending') return toast('Нельзя отправить доказательства для этого запроса.', 'err');
@@ -2055,7 +2065,7 @@ function renderStrikeTasks(root) {
 
     card.querySelector('.strike-approve-proof')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      const current = DB.get('strikeTasks', []).find(item => String(item.id) === String(id));
       if (!current || current.status !== 'Выполняется' || current.proofReviewStatus !== 'pending') {
         return toast('Доказательства уже обработаны.', 'err');
       }
@@ -2068,23 +2078,29 @@ function renderStrikeTasks(root) {
         updatedAt: now
       });
       if (!saved) return;
-      const deduction = removeOneStrikeFromStaff(saved.authorNick);
-      if (deduction) {
+      const deduction = await removeOneStrikeFromStaff(saved.authorNick);
+      if (deduction?.saved) {
         logAction('Снял один выговор у ' + saved.authorNick + ' (' + deduction.section + '): ' +
           deduction.previous + ' → ' + deduction.remaining);
+      } else if (deduction) {
+        logAction('Подтвердил выполнение задания ' + saved.authorNick +
+          ', но Firebase не сохранил снятие выговора из списка «' + deduction.section + '»');
       } else {
         logAction('Подтвердил выполнение задания по запросу ' + saved.authorNick + '; сотрудник не найден в списках Судей/Администрации');
       }
-      toast(deduction
+      toast(deduction?.saved
         ? 'Выполнение подтверждено, один выговор снят.'
-        : 'Выполнение подтверждено; запись сотрудника с выговорами в списках не найдена.', deduction ? 'ok' : 'info');
+        : deduction
+          ? 'Задание подтверждено, но выговор не сохранён в Firebase. Повторите изменение списка вручную.'
+          : 'Выполнение подтверждено; запись сотрудника с выговорами в списках не найдена.',
+        deduction?.saved ? 'ok' : deduction ? 'err' : 'info');
       renderStrikeTasks(root);
       updateNavBadges();
     });
 
     card.querySelector('.strike-reject-proof')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      const current = DB.get('strikeTasks', []).find(item => String(item.id) === String(id));
       if (!current || current.status !== 'Выполняется' || current.proofReviewStatus !== 'pending') {
         return toast('Доказательства уже обработаны.', 'err');
       }
@@ -2107,12 +2123,11 @@ function renderStrikeTasks(root) {
 
     card.querySelector('.strike-delete-task')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
-      const current = DB.get(CLOUD_KEYS.strikeTasks, []).find(item => String(item.id) === String(id));
+      const current = DB.get('strikeTasks', []).find(item => String(item.id) === String(id));
       if (!current || current.status !== 'Выполнено') return toast('Удалять можно только закрытые запросы.', 'err');
       if (!confirm('Удалить закрытый запрос ' + current.authorNick + '?')) return;
-      if (!await STRIKE_TASKS_SYNC.deleteTask(id)) return;
-      DB.set(CLOUD_KEYS.strikeTasks, DB.get(CLOUD_KEYS.strikeTasks, [])
-        .filter(item => String(item.id) !== String(id)));
+      if (await DB.set('strikeTasks', DB.get('strikeTasks', [])
+        .filter(item => String(item.id) !== String(id))) === false) return;
       logAction('Удалил закрытый запрос на снятие выговора: ' + current.authorNick);
       toast('Запрос удалён.', 'ok');
       renderStrikeTasks(root);
@@ -2243,12 +2258,10 @@ function openUserContactsModal(id) {
       vk_url: vkUrl,
       fraction: clip($('#userFraction').value.trim(), 100)
     };
-    const saved = await REQUESTS_SYNC.updateSocialContacts(user.id, contacts);
-    if (!saved) return toast('Не удалось сохранить контакты пользователя в Firebase.', 'err');
     const requests = DB.get('accessRequests', []);
     const target = requests.find(r => r && String(r.id) === String(user.id));
     if (target) Object.assign(target, contacts);
-    DB.set('accessRequests', requests);
+    if (await DB.set('accessRequests', requests) === false) return;
     closeModal();
     toast('Контакты сохранены', 'ok');
     render();
@@ -2454,12 +2467,10 @@ async function syncRArrowSocial(root, silent = false) {
       }
       const changed = Object.keys(contacts).some(key => String(user[key] || '') !== String(contacts[key] || ''));
       if (!changed) continue;
-      const saved = await REQUESTS_SYNC.updateSocialContacts(user.id, contacts);
-      if (!saved) { failed++; continue; }
       const latest = DB.get('accessRequests', []);
       const target = latest.find(item => item && String(item.id) === String(user.id));
       if (target) Object.assign(target, contacts);
-      DB.set('accessRequests', latest);
+      if (await DB.set('accessRequests', latest) === false) { failed++; continue; }
       updated++;
     }
     if (root.isConnected && root.querySelector('#allUsersBody')) paintAllUsers(root);
@@ -2515,12 +2526,10 @@ function openRoleChangeModal(id) {
     const newRole = $('#allRoleSelect')?.value || '';
     if (!allowed.some(r => r.name === newRole)) return toast('Выберите корректную должность', 'err');
     if (newRole === user.role) { closeModal(); return; }
-    const saved = await REQUESTS_SYNC.updateRole(user.id, newRole);
-    if (!saved) return;
     const latest = DB.get('accessRequests', []);
     const target = latest.find(x => x && String(x.id) === String(user.id));
     if (target) target.role = newRole;
-    DB.set('accessRequests', latest);
+    if (await DB.set('accessRequests', latest) === false) return;
     logAction('Изменил роль пользователя ' + user.nick + ': ' + user.role + ' → ' + newRole);
     closeModal();
     toast('Роль пользователя обновлена', 'ok');
@@ -2538,10 +2547,8 @@ async function revokeUserAccess(id) {
     return toast('Нельзя отозвать доступ у собственного аккаунта', 'err');
   }
   if (!confirm('Отозвать доступ у ' + user.nick + '? Аккаунт будет удалён из списка пользователей и Firebase.')) return;
-  const deleted = await REQUESTS_SYNC.deleteRequest(user.id);
-  if (!deleted) return;
   const latest = DB.get('accessRequests', []);
-  DB.set('accessRequests', latest.filter(x => !x || String(x.id) !== String(user.id)));
+  if (await DB.set('accessRequests', latest.filter(x => !x || String(x.id) !== String(user.id))) === false) return;
   logAction('Отозвал доступ: ' + user.nick + ' (' + user.role + ')');
   toast('Доступ пользователя ' + user.nick + ' отозван', 'ok');
   render();
@@ -2714,296 +2721,180 @@ function newTicketModal() {
   });
 }
 
-/* === СИНХРОНИЗАЦИЯ ЗАПРОСОВ ЗАДАНИЙ С FIREBASE === */
-const STRIKE_TASKS_SYNC = (() => {
-  const TASKS_URL = CLOUD_ROOT_URL + '/' + CLOUD_KEYS.strikeTasks;
+/* === ЕДИНАЯ СИНХРОНИЗАЦИЯ ВСЕХ ДАННЫХ С FIREBASE === */
+function createCloudSync() {
   const POLL_INTERVAL_MS = 3000;
-  const UPDATE_FIELDS = [
-    'task', 'status', 'assignedBy', 'assignedAt', 'updatedAt', 'proof',
-    'proofReviewStatus', 'proofSubmittedAt', 'reviewComment', 'proofReviewedAt', 'reviewedBy'
-  ];
+  const STALE_READ_GUARD_MS = 2000;
+  const lastWriteTime = Object.create(null);
+  const lastSeenJson = Object.create(null);
+  const writeQueues = Object.create(null);
+  const pendingWriteCounts = Object.create(null);
   let pollTimer = null;
   let isPolling = false;
+  let started = false;
+  let ready = false;
 
-  async function create(task) {
-    try {
-      const res = await fetch(TASKS_URL + '/' + encodeURIComponent(String(task.id)) + '.json', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(task)
-      });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка отправки запроса задания: HTTP ' + res.status);
-        toast('Не удалось отправить запрос задания в Firebase.', 'err');
-        return false;
-      }
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при отправке запроса задания:', e);
-      toast('Не удалось связаться с Firebase. Запрос не сохранён.', 'err');
-      return false;
+  function restoreFirebaseArrays(value) {
+    if (Array.isArray(value)) return value.map(restoreFirebaseArrays);
+    if (!isPlainObject(value)) return value;
+    const keys = Object.keys(value);
+    if (keys.length && keys.every(key => /^(0|[1-9]\d*)$/.test(key))) {
+      return keys.map(Number).sort((a, b) => a - b)
+        .map(key => restoreFirebaseArrays(value[String(key)]))
+        .filter(item => item !== null && item !== undefined);
     }
+    return Object.fromEntries(keys.map(key => [key, restoreFirebaseArrays(value[key])]));
   }
 
-  async function update(id, values) {
-    const updates = {};
-    UPDATE_FIELDS.forEach(key => {
-      if (Object.prototype.hasOwnProperty.call(values, key)) updates[key] = values[key];
+  function normalizeCloudValue(key, value) {
+    if (CLOUD_ARRAY_KEYS.includes(key)) {
+      if (value === null || value === undefined) return { ok: true, value: [] };
+      const restored = restoreFirebaseArrays(value);
+      if (Array.isArray(restored)) return { ok: true, value: restored };
+      if (isPlainObject(restored)) {
+        return {
+          ok: true,
+          value: Object.entries(restored)
+            .filter(([, item]) => item !== null && typeof item === 'object')
+            .map(([id, item]) => item.id === undefined ? { ...item, id } : item)
+        };
+      }
+      console.error('[Firebase] Некорректный формат облачного раздела «' + key + '».');
+      return { ok: false };
+    }
+    if (key === 'announcements') {
+      if (value === null || value === undefined) return { ok: true, value: '' };
+      if (typeof value === 'string') return { ok: true, value };
+      console.error('[Firebase] Некорректный формат облачного раздела «announcements».');
+      return { ok: false };
+    }
+    if (key === 'nextIds') {
+      if (value === null || value === undefined) return { ok: true, value: null };
+      const restored = restoreFirebaseArrays(value);
+      if (isPlainObject(restored)) return { ok: true, value: restored };
+      console.error('[Firebase] Некорректный формат облачного раздела «nextIds».');
+      return { ok: false };
+    }
+    return { ok: false };
+  }
+
+  function send(key, body) {
+    const previous = writeQueues[key] || Promise.resolve(true);
+    pendingWriteCounts[key] = (pendingWriteCounts[key] || 0) + 1;
+    const request = previous.catch(() => false).then(async () => {
+      try {
+        const response = await fetch(CLOUD_ROOT_URL + '/' + encodeURIComponent(key) + '.json', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body
+        });
+        if (!response.ok) {
+          console.error('[Firebase] Не удалось сохранить раздел «' + key + '»: HTTP ' + response.status);
+          toast('Не удалось сохранить раздел «' + key + '» в Firebase.', 'err');
+          return false;
+        }
+        lastSeenJson[key] = body;
+        return true;
+      } catch (e) {
+        console.error('[Firebase] Ошибка сети при сохранении раздела «' + key + '»:', e);
+        toast('Не удалось связаться с Firebase. Изменения раздела «' + key + '» не сохранены.', 'err');
+        return false;
+      }
     });
-    if (!Object.keys(updates).length) return false;
-    try {
-      const res = await fetch(TASKS_URL + '/' + encodeURIComponent(String(id)) + '.json', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates)
-      });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка изменения запроса задания: HTTP ' + res.status);
-        toast('Не удалось сохранить изменения запроса в Firebase.', 'err');
-        return false;
-      }
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при изменении запроса задания:', e);
-      toast('Не удалось связаться с Firebase. Изменения не сохранены.', 'err');
-      return false;
-    }
+    const queued = request.finally(() => {
+      pendingWriteCounts[key] = Math.max(0, (pendingWriteCounts[key] || 1) - 1);
+      if (writeQueues[key] === queued) delete writeQueues[key];
+    });
+    writeQueues[key] = queued;
+    return queued;
   }
 
-  async function deleteTask(id) {
-    try {
-      const res = await fetch(TASKS_URL + '/' + encodeURIComponent(String(id)) + '.json', { method: 'DELETE' });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка удаления закрытого запроса: HTTP ' + res.status);
-        toast('Не удалось удалить запрос из Firebase.', 'err');
-        return false;
-      }
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при удалении запроса задания:', e);
-      toast('Не удалось связаться с Firebase. Запрос не удалён.', 'err');
-      return false;
+  function write(key, value) {
+    if (!started || !CLOUD_KEYS.includes(key)) return Promise.resolve(true);
+    if (!ready) {
+      toast('Данные Firebase ещё загружаются. Изменения пока не сохранены.', 'info');
+      return Promise.resolve(false);
     }
+    let body;
+    try {
+      body = JSON.stringify(value);
+    } catch (e) {
+      console.error('[Firebase] Не удалось сериализовать раздел «' + key + '»:', e);
+      toast('Не удалось подготовить раздел «' + key + '» для Firebase.', 'err');
+      return Promise.resolve(false);
+    }
+    lastWriteTime[key] = Date.now();
+    return send(key, body);
   }
 
   async function pull() {
     if (isPolling) return;
     isPolling = true;
+    const requestStartedAt = Date.now();
+    let changed = false;
     try {
-      const res = await fetch(TASKS_URL + '.json?t=' + Date.now(), { cache: 'no-store' });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка получения запросов заданий: HTTP ' + res.status);
+      const response = await fetch(CLOUD_ROOT_URL + '.json?t=' + requestStartedAt, { cache: 'no-store' });
+      if (!response.ok) {
+        console.error('[Firebase] Ошибка получения portalData: HTTP ' + response.status);
         return;
       }
-      const data = await res.json();
-      let tasks;
-      if (Array.isArray(data)) {
-        tasks = data.filter(task => task && typeof task === 'object');
-      } else if (data === null) {
-        tasks = [];
-      } else if (data && typeof data === 'object') {
-        tasks = Object.entries(data)
-          .filter(([, task]) => task && typeof task === 'object')
-          .map(([id, task]) => ({ ...task, id: task.id === undefined ? id : task.id }));
-      } else {
-        console.error('[Firebase] Некорректный формат данных strikeTasks.');
+      const remote = await response.json();
+      if (remote !== null && !isPlainObject(remote)) {
+        console.error('[Firebase] Некорректный формат корня portalData.');
         return;
       }
-      const before = JSON.stringify(DB.get(CLOUD_KEYS.strikeTasks, []));
-      DB.set(CLOUD_KEYS.strikeTasks, tasks);
-      const after = JSON.stringify(DB.get(CLOUD_KEYS.strikeTasks, []));
-      if (before !== after) {
+
+      const data = remote || {};
+      for (const key of CLOUD_KEYS) {
+        const writtenAt = lastWriteTime[key] || 0;
+        if (writtenAt > requestStartedAt || Date.now() - writtenAt < STALE_READ_GUARD_MS ||
+            pendingWriteCounts[key]) continue;
+
+        const cloudValue = Object.prototype.hasOwnProperty.call(data, key) ? data[key] : null;
+        const normalized = normalizeCloudValue(key, cloudValue);
+        if (!normalized.ok) continue;
+        const serialized = JSON.stringify(normalized.value);
+        const localRaw = localStorage.getItem(DB_CONFIG.storagePrefix + key);
+        const known = Object.prototype.hasOwnProperty.call(lastSeenJson, key)
+          ? lastSeenJson[key]
+          : localRaw;
+        if (localRaw !== serialized) writeLocalData(key, normalized.value);
+        if (known !== serialized) changed = true;
+        lastSeenJson[key] = serialized;
+      }
+
+      ready = true;
+      changed = ensureSeedAccounts() || changed;
+      if (pendingSessionRestore) {
+        const savedSession = pendingSessionRestore;
+        pendingSessionRestore = null;
+        enterApp(savedSession);
+      }
+      const pendingHandled = checkPendingLogin();
+      const sessionValid = enforceCurrentSession();
+      if (changed && state.user) {
         updateNavBadges();
-        if (state.user && state.currentSection === 'strikeTasks') {
-          const active = document.activeElement;
-          const isTyping = Boolean(active && active.matches && active.matches('input, textarea'));
-          if (!isTyping) render();
-        }
+        const active = document.activeElement;
+        const isEditing = Boolean(active && typeof active.matches === 'function' &&
+          active.matches('input, textarea, select'));
+        if (!isEditing && !pendingHandled && sessionValid) render();
       }
     } catch (e) {
-      console.error('[Firebase] Ошибка сети при получении запросов заданий:', e);
+      console.error('[Firebase] Ошибка синхронизации portalData:', e);
     } finally {
       isPolling = false;
     }
   }
 
   function start() {
-    if (pollTimer !== null) return;
+    if (started) return;
+    started = true;
     pull();
     pollTimer = setInterval(pull, POLL_INTERVAL_MS);
   }
 
-  return { create, update, deleteTask, pull, start };
-})();
-
-/* === ЕДИНЫЙ МОДУЛЬ СИНХРОНИЗАЦИИ ЗАЯВОК НА ДОСТУП С FIREBASE === */
-const REQUESTS_SYNC = (() => {
-  const REQUESTS_URL = CLOUD_ROOT_URL + '/' + CLOUD_KEYS.accessRequests;
-  const POLL_INTERVAL_MS = 3000;
-  let pollTimer = null;
-  let isPolling = false;
-  let lastRequestsJson = null; // последний список, который видел именно этот таб
-
-  // Новая заявка: PUT только этой заявки в /portalData/accessRequests/<id>.json
-  async function createRequest(newReq) {
-    try {
-      const res = await fetch(REQUESTS_URL + '/' + newReq.id + '.json', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newReq)
-      });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка отправки заявки: HTTP ' + res.status);
-        toast('Ошибка отправки заявки: сервер вернул ' + res.status + '. Попробуйте ещё раз.', 'err');
-        return false;
-      }
-      console.log('[Firebase] Заявка ' + newReq.id + ' отправлена (PUT HTTP ' + res.status + ')');
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при отправке заявки:', e);
-      toast('Ошибка сети: не удалось отправить заявку. Проверьте интернет и попробуйте ещё раз.', 'err');
-      return false;
-    }
-  }
-
-  // Одобрение может одновременно назначить выбранную роль, чтобы обновления были атомарными.
-  async function updateStatus(id, status, role) {
-    try {
-      const updates = { status };
-      if (role !== undefined) updates.role = role;
-      const res = await fetch(REQUESTS_URL + '/' + id + '.json', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates)
-      });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка изменения статуса заявки: HTTP ' + res.status);
-        toast('Ошибка изменения статуса заявки: сервер вернул ' + res.status + '. Попробуйте ещё раз.', 'err');
-        return false;
-      }
-      console.log('[Firebase] Статус заявки ' + id + ' обновлён: ' + status + ' (PATCH HTTP ' + res.status + ')');
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при изменении статуса заявки:', e);
-      toast('Ошибка сети: не удалось изменить статус заявки. Попробуйте ещё раз.', 'err');
-      return false;
-    }
-  }
-
-  // Смена роли пользователя из вкладки «Весь список»: PATCH только поля role.
-  async function updateRole(id, role) {
-    try {
-      const res = await fetch(REQUESTS_URL + '/' + id + '.json', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role })
-      });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка изменения роли пользователя: HTTP ' + res.status);
-        toast('Ошибка изменения роли: сервер вернул ' + res.status + '. Попробуйте ещё раз.', 'err');
-        return false;
-      }
-      console.log('[Firebase] Роль пользователя ' + id + ' обновлена: ' + role + ' (PATCH HTTP ' + res.status + ')');
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при изменении роли пользователя:', e);
-      toast('Ошибка сети: не удалось изменить роль. Проверьте интернет и попробуйте ещё раз.', 'err');
-      return false;
-    }
-  }
-
-  // Контакты и фракция хранятся в той же записи одобренной заявки пользователя.
-  async function updateSocialContacts(id, contacts) {
-    const updates = {};
-    ['discord_id', 'vk_url', 'fraction'].forEach(key => {
-      if (Object.prototype.hasOwnProperty.call(contacts, key)) updates[key] = contacts[key];
-    });
-    if (!Object.keys(updates).length) return true;
-    try {
-      const res = await fetch(REQUESTS_URL + '/' + encodeURIComponent(String(id)) + '.json', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates)
-      });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка сохранения контактов пользователя: HTTP ' + res.status);
-        return false;
-      }
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при сохранении контактов пользователя:', e);
-      return false;
-    }
-  }
-
-  // Отзыв доступа: удаляет только конкретную запись аккаунта из Firebase.
-  async function deleteRequest(id) {
-    try {
-      const res = await fetch(REQUESTS_URL + '/' + id + '.json', { method: 'DELETE' });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка отзыва доступа: HTTP ' + res.status);
-        toast('Ошибка отзыва доступа: сервер вернул ' + res.status + '. Попробуйте ещё раз.', 'err');
-        return false;
-      }
-      console.log('[Firebase] Аккаунт ' + id + ' удалён из заявок (DELETE HTTP ' + res.status + ')');
-      return true;
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при отзыве доступа:', e);
-      toast('Ошибка сети: не удалось отозвать доступ. Проверьте интернет и попробуйте ещё раз.', 'err');
-      return false;
-    }
-  }
-
-  function refreshUI() {
-    if (!state.user) return;
-    const active = document.activeElement;
-    const isTyping = Boolean(active && typeof active.matches === 'function' && active.matches('input, textarea'));
-    // Пока пользователь печатает, активный экран не перерисовываем — только счётчики.
-    if (!isTyping) render();
-    else updateNavBadges();
-  }
-
-  // Фоновый опрос: GET /portalData/accessRequests.json раз в 3 секунды.
-  async function pullRequests() {
-    if (isPolling) return;
-    isPolling = true;
-    try {
-      const res = await fetch(REQUESTS_URL + '.json?t=' + Date.now(), { cache: 'no-store' });
-      if (!res.ok) {
-        console.error('[Firebase] Ошибка получения заявок: HTTP ' + res.status);
-        return;
-      }
-      const data = await res.json();
-      if (data === null || data === undefined) return;
-
-      const requests = Array.isArray(data) ? data.filter(Boolean) : Object.values(data).filter(Boolean);
-      const before = JSON.stringify(DB.get('accessRequests', []));
-      DB.set('accessRequests', requests);
-      ensureSeedAccounts();
-      const after = JSON.stringify(DB.get('accessRequests', []));
-      // Сравниваем с последним списком этого таба, а не только с localStorage:
-      // в другой вкладке того же браузера localStorage общий, и экран мог не обновиться.
-      const known = lastRequestsJson === null ? before : lastRequestsJson;
-      lastRequestsJson = after;
-      // Сначала проверяем экран ожидания (автовход/отказ), затем актуальность текущей сессии.
-      const pendingHandled = checkPendingLogin();
-      const sessionValid = enforceCurrentSession();
-      if (!pendingHandled && sessionValid && known !== after) refreshUI();
-    } catch (e) {
-      console.error('[Firebase] Ошибка сети при получении заявок:', e);
-    } finally {
-      isPolling = false;
-    }
-  }
-
-  function start() {
-    if (pollTimer !== null) return;
-    pullRequests();
-    pollTimer = setInterval(pullRequests, POLL_INTERVAL_MS);
-  }
-
-  return { createRequest, updateStatus, updateRole, updateSocialContacts, deleteRequest, pullRequests, start };
-})();
+  return { write, pull, start, isReady: () => ready };
+}
 
 /* ============================  СТАРТ  ============================ */
 $('#logoutBtn').addEventListener('click', logout);
@@ -3012,7 +2903,7 @@ $('#burger').addEventListener('click', () => {
   $('#burger').classList.toggle('open');
 });
 getRArrowConfig();
+CLOUD_SYNC = createCloudSync();
 initAuthScreen();
-REQUESTS_SYNC.start();
-STRIKE_TASKS_SYNC.start();
+CLOUD_SYNC.start();
 
