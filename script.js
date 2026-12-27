@@ -580,7 +580,11 @@ function initAuthScreen() {
     const nick = clip($('#applyNick').value.trim(), 32);
     const password = $('#applyPassword').value;
     const role = $('#applyRole').value;
+    const vkInput = $('#applyVk').value.trim();
+    const cleanVkUrl = normalizeVkUrl(vkInput);
     if (!NICK_PATTERN.test(nick)) return toast('Ник должен быть в формате Nick_Name, например Ivan_Petrov', 'err');
+    if (!vkInput) return toast('Укажите ссылку или ID ВКонтакте.', 'err');
+    if (!cleanVkUrl) return toast('Укажите корректную ссылку или ID ВКонтакте (vk.com или vk.ru).', 'err');
     if (password.length < PASSWORD_MIN_LENGTH || password.length > 100) return toast('Пароль должен содержать от ' + PASSWORD_MIN_LENGTH + ' до 100 символов', 'err');
     if (!ROLES.some(r => !r.full && r.name === role)) return toast('Выберите должность из списка', 'err');
     const reqs = DB.get('accessRequests', []);
@@ -595,7 +599,7 @@ function initAuthScreen() {
     const accessCheck = await checkRArrowAccess(nick);
     const autoApproved = Boolean(accessCheck && accessCheck.has_access === true && accessCheck.disabled === false);
     const now = Date.now();
-    const newReq = { id: now, nick, role, passwordSalt, passwordHash, status: autoApproved ? 'approved' : 'pending', time: now };
+    const newReq = { id: now, nick, role, vk: cleanVkUrl, passwordSalt, passwordHash, status: autoApproved ? 'approved' : 'pending', time: now };
     const latest = DB.get('accessRequests', []);
     latest.push(newReq);
     if (await DB.set('accessRequests', latest) === false) {
@@ -1850,8 +1854,9 @@ function renderAccessRequests(root) {
   const statusLabels = { pending: 'На рассмотрении', approved: 'Одобрено', rejected: 'Отклонено' };
   root.innerHTML =
     '<div class="page-head"><h2>' + esc(SECTION_ACCESS.accessReq.title) + '</h2><p>Одобряйте или отклоняйте заявки на регистрацию в портале.</p></div>' +
-    (reqs.length ? reqs.map(r =>
-      '<div class="request-card glass" data-id="' + esc(r.id) + '">' +
+    (reqs.length ? reqs.map(r => {
+      const applicantVk = r.status === 'pending' ? normalizeVkUrl(r.vk || r.vk_url) : '';
+      return '<div class="request-card glass" data-id="' + esc(r.id) + '">' +
         '<div class="req-info"><div class="req-nick">' + esc(r.nick) + '</div>' +
         (r.status === 'pending' && hasFullAccess()
           ? '<select class="approve-role">' +
@@ -1859,13 +1864,16 @@ function renderAccessRequests(root) {
             ROLES.map(role => '<option value="' + esc(role.name) + '"' + (role.name === r.role ? ' selected' : '') + '>' + esc(role.name) + '</option>').join('') +
             '</select>'
           : '<div class="req-role">' + esc(r.role) + '</div>') +
+        (applicantVk
+          ? '<div class="req-time">ВКонтакте: <a href="' + esc(applicantVk) + '" target="_blank" rel="noopener noreferrer">Открыть профиль</a></div>'
+          : '') +
         '<div class="req-time">' + new Date(r.time).toLocaleString('ru-RU') + '</div></div>' +
         '<span class="status-pill ' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? r.status : 'rejected') + '">' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? statusLabels[r.status] : 'Отклонено') + '</span>' +
         (r.status === 'pending' ? '<div class="request-actions">' +
           '<button class="btn btn-ok btn-sm approve-r">Одобрить</button>' +
           '<button class="btn btn-danger btn-sm reject-r">Отклонить</button></div>' : '') +
-      '</div>'
-    ).join('') : '<div class="panel glass empty-state">Заявок нет</div>');
+      '</div>';
+    }).join('') : '<div class="panel glass empty-state">Заявок нет</div>');
 
   root.querySelectorAll('.request-card').forEach(card => {
     const id = Number(card.dataset.id);
@@ -2320,12 +2328,22 @@ async function checkRArrowAccess(nick) {
 }
 
 function normalizeVkUrl(value) {
-  const text = String(value || '').trim();
+  let text = String(value || '').trim();
   if (!text) return '';
-  if (/^\d+$/.test(text)) return 'https://vk.ru/id' + text;
+  if (/^\d+$/.test(text)) return 'https://vk.com/id' + text;
+  if (text.startsWith('@')) {
+    text = 'https://vk.com/' + text.slice(1);
+  } else if (/^http:\/\//i.test(text)) {
+    return '';
+  } else if (!/^https:\/\//i.test(text)) {
+    if (/^(?:www\.)?vk\.(?:com|ru)(?:[/?#]|$)/i.test(text)) text = 'https://' + text;
+    else return '';
+  }
   try {
     const url = new URL(text);
-    if (url.protocol !== 'https:' || !['vk.ru', 'www.vk.ru', 'vk.com', 'www.vk.com'].includes(url.hostname)) return '';
+    if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+        !['vk.ru', 'www.vk.ru', 'vk.com', 'www.vk.com'].includes(url.hostname.toLowerCase()) ||
+        !url.pathname.split('/').some(Boolean)) return '';
     return url.href;
   } catch {
     return '';
@@ -2343,7 +2361,7 @@ function openUserContactsModal(id) {
       '<label style="font-size:12px;color:var(--muted)">Discord ID</label>' +
       '<input type="text" id="userDiscordId" maxlength="100" value="' + esc(user.discord_id || '') + '" placeholder="Discord ID">' +
       '<label style="font-size:12px;color:var(--muted)">Ссылка ВКонтакте</label>' +
-      '<input type="url" id="userVkUrl" maxlength="300" value="' + esc(user.vk_url || '') + '" placeholder="https://vk.ru/id...">' +
+      '<input type="url" id="userVkUrl" maxlength="300" value="' + esc(user.vk_url || user.vk || '') + '" placeholder="https://vk.ru/id...">' +
       '<label style="font-size:12px;color:var(--muted)">Фракция</label>' +
       '<input type="text" id="userFraction" maxlength="100" value="' + esc(user.fraction || '') + '" placeholder="Фракция">' +
       '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
@@ -2359,6 +2377,7 @@ function openUserContactsModal(id) {
     const contacts = {
       discord_id: clip($('#userDiscordId').value.trim(), 100),
       vk_url: vkUrl,
+      vk: vkUrl,
       fraction: clip($('#userFraction').value.trim(), 100)
     };
     const requests = DB.get('accessRequests', []);
@@ -2383,7 +2402,7 @@ function allUsersRowsHtml(list, canManage) {
     const time = Number(r.time);
     const dateStr = Number.isFinite(time) && time > 0 ? new Date(time).toLocaleString('ru-RU') : '—';
     const discordId = String(r.discord_id || '');
-    const vkUrl = normalizeVkUrl(r.vk_url);
+    const vkUrl = normalizeVkUrl(r.vk_url || r.vk);
     let actions = '';
     if (canManage) {
       if (isSeedAccountRecord(r)) {
@@ -2423,7 +2442,7 @@ function paintAllUsers(root) {
   const all = getAllApprovedUsers();
   const list = query ? all.filter(r => {
     const meta = roleGroupInfo(r.role);
-    return [r.nick, r.role, meta.group, r.fraction, r.discord_id, r.vk_url]
+    return [r.nick, r.role, meta.group, r.fraction, r.discord_id, r.vk_url, r.vk]
       .some(v => String(v || '').toLowerCase().includes(query));
   }) : all;
   const canManage = hasFullAccess();
