@@ -186,8 +186,6 @@ let pendingSessionRestore = null;
 
 const SEED = {
   accessRequests: [
-    { id: 1, nick: 'Mikhail_Volkov', role: 'Судья', status: 'pending', time: Date.now() - 3600e3 },
-    { id: 2, nick: 'Anna_Smirnova',  role: 'Сотрудник отдела Insp', status: 'pending', time: Date.now() - 7200e3 },
     // Готовый аккаунт создателя: Samuel_Sung, роль «След. ЦА» (полный доступ).
     // Пароль не хранится в открытом виде: только PBKDF2-HMAC-SHA256, 150 000 итераций.
     { id: 3, nick: 'Samuel_Sung', role: 'След. ЦА', status: 'approved', time: Date.now() - 1800e3,
@@ -195,19 +193,13 @@ const SEED = {
       passwordHash: '5b47b54625d535615c2b489aa2a0183394332d1b1a0e08cad6fd93f8085d7328' }
   ],
   strikeTasks: [],
-  helpRequests: [
-    { id: 1, nick: 'Ivan_Test', message: 'Не могу войти — пишет, что заявка на рассмотрении уже сутки.', status: 'open', time: Date.now() - 5400e3, reply: '' }
-  ],
+  helpRequests: [],
   lawsuits: [
     { id: 1, title: 'Принятие иска (постановление суда)', category: 'Окружной суд', body: '[center][b][color=#FF0000]ОКРУЖНОЙ СУД ОКРУГА БЛЭЙН[/color][/b]\n[b]штат Сан-Андреас[/b][/center]\n\n[b]ИСТЕЦ:[/b] Nick_Name\n[b]ОТВЕТЧИК:[/b] Nick_Name\n[b]ДАТА ПОДАЧИ:[/b] ДД.ММ.ГГГГ\n\n[hr][/hr]\n\nЗаседание состоялось. Выслушав стороны и изучив представленные доказательства, суд\n[b]ПОСТАНОВИЛ:[/b]\n\n1. Иск Nick_Name к Nick_Name удовлетворить полностью.\n2. Взыскать с ответчика компенсацию в размере $______ в пользу истца.\n3. Решение вступает в законную силу с момента его опубликования.\n\n[hr][/hr]\n\n[b]Судья Окружного суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' },
     { id: 2, title: 'Отказ в принятии иска (определение)', category: 'Окружной суд', body: '[center][b][color=#FF0000]ОКРУЖНОЙ СУД ОКРУГА БЛЭЙН[/color][/b]\n[b]штат Сан-Андреас[/b][/center]\n\n[b]ИСТЕЦ:[/b] Nick_Name\n[b]ОТВЕТЧИК:[/b] Nick_Name\n\n[hr][/hr]\n\nРассмотрев иск и приложенные материалы, суд установил, что заявленные требования не соответствуют правилам подачи исков (отсутствуют доказательства / неверное оформление / истёк срок давности).\n\nНа основании изложенного суд\n[b]ОПРЕДЕЛИЛ:[/b]\n\n1. Возвратить иск заявителю без рассмотрения.\n2. Разъяснить истцу право на повторное обращение после устранения недостатков.\n\n[hr][/hr]\n\n[b]Судья Окружного суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' },
     { id: 3, title: 'Закрытие дела (верховный суд)', category: 'Верховный суд', body: '[center][b][color=#8B0000]ВЕРХОВНЫЙ СУД ШТАТА САН-АНДРЕАС[/color][/b][/center]\n\n[b]ЗАЯВИТЕЛЬ:[/b] Nick_Name\n[b]СУД ПЕРВОЙ ИНСТАНЦИИ:[/b] Окружной суд округа Блэйн\n[b]НОМЕР ДЕЛА:[/b] №_____\n\n[hr][/hr]\n\nПроверив материалы дела и доводы апелляционной жалобы, Верховный Суд\n[b]ПОСТАНОВИЛ:[/b]\n\n1. Решение Окружного суда округа Блэйн по делу №_____ оставить без изменения.\n2. Апелляционную жалобу Nick_Name — без удовлетворения.\n3. Дело считать закрытым. Дальнейшему обжалованию не подлежит.\n\n[hr][/hr]\n\n[b]Председатель Верховного Суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' }
   ],
-  checks: [
-    { id: 1, day: 'Понедельник', fraction: 'Полиция LS',   time: '18:00', insp: 'Mikhail_Volkov', status: 'Запланирована' },
-    { id: 2, day: 'Среда',       fraction: 'Больница LS',  time: '20:00', insp: 'Anna_Smirnova',  status: 'Проведена' },
-    { id: 3, day: 'Пятница',     fraction: 'Правительство',time: '19:30', insp: 'Mikhail_Volkov', status: 'Запланирована' }
-  ],
+  checks: [],
   orgQuestions: [
     { id: 1, title: 'Общие вопросы при проверке Полиции LS', category: 'Полиция LS', body: '[center][b]ПРОВЕРКА: ПОЛИЦИЯ LS[/b][/center]\n\n[b]1. Устав и регламент[/b]\n— Актуальная версия устава размещена в Discord фракции?\n— Соблюдается ли субординация между сотрудниками?\n\n[b]2. Работа с гражданами[/b]\n— Как оформляется задержание и разъясняются права?\n— Ведётся ли учёт розыска и отчётов?\n\n[b]3. Вооружение и транспорт[/b]\n— Исправность служебного транспорта и наличие номеров.\n— Учёт выданного вооружения и боеприпасов.' },
     { id: 2, title: 'Блиц-опрос сотрудников Полиции LS', category: 'Полиция LS', body: '[b]Вопросы сотруднику:[/b]\n\n1. Какие основания для задержания гражданина?\n2. В каких случаях разрешено применение огнестрельного оружия?\n3. Порядок действий при задержании вооружённого преступника.\n4. Кому подчиняется сотрудник во время патруля?\n5. Как правильно составить рапорт о применении оружия?' },
@@ -215,39 +207,19 @@ const SEED = {
     { id: 4, title: 'Проверка Правительства: документы и приёмы', category: 'Правительство', body: '[center][b]ПРОВЕРКА: ПРАВИТЕЛЬСТВО[/b][/center]\n\n[b]1. Нормативные акты[/b]\n— Актуальны ли действующие постановления и указы?\n— Доступны ли они для ознакомления сотрудникам?\n\n[b]2. Приём граждан[/b]\n— Соблюдается ли график приёма?\n— Фиксируются ли обращения и жалобы?\n\n[b]3. Взаимодействие с организациями[/b]\n— Как организовано взаимодействие с Полицией и Больницей?' },
     { id: 5, title: 'Иные организации: общий шаблон проверки', category: 'Прочее', body: '[b]Общий шаблон для проверки организации:[/b]\n\n1. Актуальность устава и внутренних регламентов.\n2. Проверка состава и распределения обязанностей.\n3. Знание сотрудниками базовых регламентов.\n4. Ведение документации и отчётности.\n5. Материально-техническая база.\n6. Выявленные нарушения и сроки их устранения.' }
   ],
-  judges: [
-    { id: 1, nick: 'Viktor_Kramov',   role: 'Судья', vk: 'vk.com/kramov', discord: 'kramov#0001', strikes: 0 },
-    { id: 2, nick: 'Elena_Vishnevskaya', role: 'Судья', vk: 'vk.com/vishnev', discord: 'vish#7777', strikes: 1 }
-  ],
-  insp: [
-    { id: 1, nick: 'Mikhail_Volkov', role: 'Глава Insp',           vk: 'vk.com/volkov',  discord: 'volkov#1111', strikes: 0 },
-    { id: 2, nick: 'Anna_Smirnova',  role: 'Зам. Главы Insp',      vk: 'vk.com/smirnova',discord: 'anna#2222',   strikes: 0 },
-    { id: 3, nick: 'Denis_Orlov',    role: 'Сотрудник отдела Insp',vk: 'vk.com/orlov',   discord: 'orlov#3333',  strikes: 2 }
-  ],
-  admins: [
-    { id: 1, nick: 'Artem_Glava',  role: 'ГС ЦА',            vk: 'vk.com/glava',   discord: 'glava#0001', strikes: 0 },
-    { id: 2, nick: 'Sergey_Sled',  role: 'След. ГОС',        vk: 'vk.com/sled',    discord: 'sled#0002',  strikes: 0 },
-    { id: 3, nick: 'Olga_Kurator', role: 'Куратор ГОС',      vk: 'vk.com/kurator', discord: 'kurator#03', strikes: 1 }
-  ],
+  judges: [],
+  insp: [],
+  admins: [],
   announcements: 'Добро пожаловать на портал ГОС! Здесь публикуются объявления следящих: график заседаний, проверки и важные распоряжения. Следите за обновлениями.',
-  chatTickets: [
-    { id: 1, authorNick: 'Elena_Vishnevskaya', authorRole: 'Судья', subject: 'Вопрос по графику заседаний', createdAt: Date.now() - 86400e3,
-      messages: [
-        { from: 'user', nick: 'Elena_Vishnevskaya', role: 'Судья', text: 'Здравствуйте! Когда будет обновлён график заседаний?', time: Date.now() - 86400e3 },
-        { from: 'admin', nick: 'Artem_Glava', role: 'ГС ЦА', text: 'Здравствуйте. График обновим до конца недели.', time: Date.now() - 86000e3 }
-      ] }
-  ],
+  chatTickets: [],
   logs: [],
   nextIds: { access: 4, help: 2, lawsuits: 4, checks: 4, orgQuestions: 6, judges: 3, insp: 4, admins: 4, tickets: 2, logs: 1 }
 };
 
 function seedIfEmpty() {
   for (const key of Object.keys(SEED)) {
-    const val = DB.get(key, null);
-    if (val === null) {
-      localStorage.removeItem(DB_CONFIG.storagePrefix + key);
-      DB.set(key, SEED[key]);
-    }
+    const storageKey = DB_CONFIG.storagePrefix + key;
+    if (localStorage.getItem(storageKey) === null) DB.set(key, SEED[key]);
   }
 }
 
@@ -633,8 +605,11 @@ function initAuthScreen() {
       return;
     }
     if (autoApproved) {
+      const rosterSynced = await syncUserRoleRoster(newReq, role);
       if (enterApp({ nick, role })) {
-        toast('Доступ подтверждён через r-arrow. Добро пожаловать!', 'ok');
+        toast(rosterSynced
+          ? 'Доступ подтверждён через r-arrow. Добро пожаловать!'
+          : 'Доступ подтверждён, но список должностей не удалось обновить.', rosterSynced ? 'ok' : 'err');
       } else {
         toast('Заявка одобрена, но автоматический вход не выполнен. Войдите с указанными ником и паролем.', 'err');
       }
@@ -1681,6 +1656,50 @@ const STAFF_CONFIG = {
   admins: { title: 'Список Администрации', sub: 'Высшая администрация и следящие.' }
 };
 
+const ROLE_ROSTER_SECTIONS = ['judges', 'insp', 'admins'];
+
+function rosterSectionForRole(role) {
+  if (role === 'Судья') return 'judges';
+  if (['Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'].includes(role)) return 'insp';
+  if (FULL_ACCESS.includes(role)) return 'admins';
+  return null;
+}
+
+async function removeUserFromRoleRosters(nick) {
+  const normalizedNick = String(nick || '').toLowerCase();
+  const removed = {};
+  const writes = ROLE_ROSTER_SECTIONS.map(section => {
+    const people = DB.get(section, []);
+    removed[section] = people.filter(person =>
+      person && typeof person.nick === 'string' && person.nick.toLowerCase() === normalizedNick);
+    return DB.set(section, people.filter(person =>
+      !person || typeof person.nick !== 'string' || person.nick.toLowerCase() !== normalizedNick));
+  });
+  const results = await Promise.all(writes);
+  return { removed, saved: results.every(result => result !== false) };
+}
+
+async function syncUserRoleRoster(user, role) {
+  if (!user || typeof user.nick !== 'string' || !user.nick.trim()) return false;
+  const { removed, saved: removalsSaved } = await removeUserFromRoleRosters(user.nick);
+  const section = rosterSectionForRole(role);
+  if (!section) return removalsSaved;
+
+  const previous = removed[section].find(Boolean) ||
+    ROLE_ROSTER_SECTIONS.reduce((found, key) => found || removed[key].find(Boolean), null);
+  const people = DB.get(section, []);
+  const card = {
+    id: previous && previous.id !== undefined ? previous.id : nextId(section),
+    nick: user.nick,
+    role,
+    vk: clip(String(user.vk_url || user.vk || (previous && previous.vk) || ''), 100),
+    discord: clip(String(user.discord_id || user.discord || (previous && previous.discord) || ''), 100),
+    strikes: Math.min(3, Math.max(0, Math.floor(Number(previous && previous.strikes) || 0)))
+  };
+  people.push(card);
+  return (await DB.set(section, people)) !== false && removalsSaved;
+}
+
 function renderStaff(root, section) {
   const cfg = STAFF_CONFIG[section];
   const people = DB.get(section, []) || [];
@@ -1825,13 +1844,18 @@ async function setReqStatus(id, status, root, role) {
   }
   const latest = DB.get('accessRequests', []);
   const target = latest.find(x => String(x.id) === String(id));
-  if (target) {
-    target.status = status;
-    if (status === 'approved') target.role = approvedRole;
-  }
+  if (!target) return toast('Заявка не найдена', 'err');
+  target.status = status;
+  if (status === 'approved') target.role = approvedRole;
   if (await DB.set('accessRequests', latest) === false) return;
+  const rosterSynced = status === 'approved'
+    ? await syncUserRoleRoster(target, approvedRole)
+    : true;
   logAction((status === 'approved' ? 'Одобрил заявку: ' : 'Отклонил заявку: ') + r.nick + ' (' + (status === 'approved' ? approvedRole : r.role) + ')');
-  toast(status === 'approved' ? 'Заявка одобрена' : 'Заявка отклонена', status === 'approved' ? 'ok' : 'info');
+  if (status === 'approved' && !rosterSynced) logAction('Не удалось полностью обновить списки должностей для ' + target.nick);
+  toast(status === 'approved'
+    ? rosterSynced ? 'Заявка одобрена' : 'Заявка одобрена, но список должностей обновлён не полностью'
+    : 'Заявка отклонена', status === 'approved' ? rosterSynced ? 'ok' : 'err' : 'info');
   renderAccessRequests(root);
   updateNavBadges();
 }
@@ -2583,11 +2607,14 @@ function openRoleChangeModal(id) {
     if (newRole === user.role) { closeModal(); return; }
     const latest = DB.get('accessRequests', []);
     const target = latest.find(x => x && String(x.id) === String(user.id));
-    if (target) target.role = newRole;
+    if (!target) return toast('Пользователь не найден', 'err');
+    target.role = newRole;
     if (await DB.set('accessRequests', latest) === false) return;
+    const rosterSynced = await syncUserRoleRoster(target, newRole);
     logAction('Изменил роль пользователя ' + user.nick + ': ' + user.role + ' → ' + newRole);
+    if (!rosterSynced) logAction('Не удалось полностью обновить списки должностей для ' + target.nick);
     closeModal();
-    toast('Роль пользователя обновлена', 'ok');
+    toast(rosterSynced ? 'Роль пользователя обновлена' : 'Роль обновлена, но список должностей обновлён не полностью', rosterSynced ? 'ok' : 'err');
     render();
   });
 }
@@ -2604,8 +2631,10 @@ async function revokeUserAccess(id) {
   if (!confirm('Отозвать доступ у ' + user.nick + '? Аккаунт будет удалён из списка пользователей и Firebase.')) return;
   const latest = DB.get('accessRequests', []);
   if (await DB.set('accessRequests', latest.filter(x => !x || String(x.id) !== String(user.id))) === false) return;
+  const rostersSynced = (await removeUserFromRoleRosters(user.nick)).saved;
   logAction('Отозвал доступ: ' + user.nick + ' (' + user.role + ')');
-  toast('Доступ пользователя ' + user.nick + ' отозван', 'ok');
+  if (!rostersSynced) logAction('Не удалось полностью удалить ' + user.nick + ' из списков должностей');
+  toast(rostersSynced ? 'Доступ пользователя ' + user.nick + ' отозван' : 'Доступ отозван, но списки должностей обновлены не полностью', rostersSynced ? 'ok' : 'err');
   render();
 }
 
