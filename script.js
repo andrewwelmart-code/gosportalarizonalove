@@ -121,6 +121,12 @@ const SECTION_ACCESS = {
   logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false }
 };
 
+const SIDEBAR_SECTION_ORDER = [
+  'lawsuits', 'checks', 'checkReports', 'weeklyReports', 'orgQuestions',
+  'judges', 'insp', 'admins', 'chat', 'accessReq', 'strikeTasks',
+  'allUsers', 'helpDesk', 'logs'
+];
+
 const NAV_ICONS = {
   dashboard:  '<path d="M3 12l9-9 9 9"/><path d="M5 10v10h14V10"/>',
   lawsuits:   '<path d="M12 3v18"/><path d="M5 7l7-4 7 4v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10z"/>',
@@ -1036,7 +1042,8 @@ function buildNav() {
   const nav = $('#sideNav');
   nav.innerHTML = '';
   const items = [{ key: 'dashboard', title: 'Главная' }].concat(
-    Object.keys(SECTION_ACCESS).filter(k => hasAccess(k)).map(k => ({ key: k, title: SECTION_ACCESS[k].title }))
+    SIDEBAR_SECTION_ORDER.filter(key => hasAccess(key))
+      .map(key => ({ key, title: SECTION_ACCESS[key].title }))
   );
   items.forEach(it => {
     const div = document.createElement('div');
