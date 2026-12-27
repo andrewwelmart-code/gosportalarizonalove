@@ -111,7 +111,7 @@ const SECTION_ACCESS = {
   admins:      { title: 'Список Администрации', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
   chat:        { title: 'Связь со следящими',   roles: ['Судья', 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
   accessReq:   { title: 'Заявки на доступ',     roles: FULL_ACCESS,                                            edit: true },
-  strikeTasks: { title: 'Запрос задания на снятие выговора', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья'], edit: true },
+  strikeTasks: { title: 'Запрос задания на снятие выговора', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Судья'], edit: true },
   allUsers:    { title: 'Весь список',          roles: ROLES.map(r => r.name),                                 edit: true },
   helpDesk:    { title: 'Помощь модерации',     roles: FULL_ACCESS,                                            edit: true },
   logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false }
