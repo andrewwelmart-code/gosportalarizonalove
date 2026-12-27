@@ -393,6 +393,61 @@ function confirmModal(message) {
   });
 }
 
+function textInputModal(title, message, placeholder, emptyError) {
+  return new Promise(resolve => {
+    const root = $('#modalRoot');
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown);
+      closeModal();
+      root.onclick = null;
+      resolve(value);
+    };
+    const submit = () => {
+      const value = input.value.trim();
+      if (!value) {
+        toast(emptyError, 'err');
+        input.focus();
+        return;
+      }
+      finish(value);
+    };
+    const onKeyDown = event => {
+      if (event.key === 'Escape') finish(null);
+    };
+    openModal(
+      '<h3>' + esc(title) + '</h3>' +
+      '<p class="modal-sub" style="white-space:pre-wrap">' + esc(message) + '</p>' +
+      '<form id="textInputModalForm">' +
+        '<textarea id="textInputModalValue" maxlength="1000" placeholder="' + esc(placeholder) + '"></textarea>' +
+        '<div class="modal-actions">' +
+          '<button type="button" class="btn btn-outline" id="textInputModalCancel">Отмена</button>' +
+          '<button type="submit" class="btn btn-primary">Подтвердить</button>' +
+        '</div>' +
+      '</form>',
+      'text-input-modal'
+    );
+    const form = root.querySelector('#textInputModalForm');
+    const input = root.querySelector('#textInputModalValue');
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      submit();
+    });
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        submit();
+      }
+    });
+    root.querySelector('#textInputModalCancel').addEventListener('click', () => finish(null));
+    root.onclick = event => { if (event.target === root) finish(null); };
+    document.addEventListener('keydown', onKeyDown);
+    input.focus();
+  });
+}
+
 function isRevokedUser(nick) {
   const normalizedNick = String(nick || '').trim().toLowerCase();
   return (DB.get('revokedUsers', []) || []).some(item =>
@@ -2983,7 +3038,14 @@ function renderStrikeTasks(root) {
       if (!current || current.status !== 'Выполняется' || current.proofReviewStatus !== 'pending') {
         return toast('Доказательства уже обработаны.', 'err');
       }
-      const reviewComment = clip(prompt('Комментарий с причиной отклонения:') || '', 1000).trim();
+      const commentInput = await textInputModal(
+        'Отклонение доказательств',
+        'Укажите комментарий с причиной отклонения. Enter — подтвердить, Shift+Enter — новая строка.',
+        'Причина отклонения / что нужно исправить...',
+        'Укажите комментарий для доработки доказательств.'
+      );
+      if (commentInput === null) return;
+      const reviewComment = clip(commentInput, 1000).trim();
       if (!reviewComment) return toast('Укажите комментарий для доработки доказательств.', 'err');
       const now = Date.now();
       const saved = await persistStrikeTask(id, {
