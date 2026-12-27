@@ -35,7 +35,7 @@
     <form id="loginForm" class="auth-form">
       <label>Уже одобрены? Вход по Nick_Name и паролю</label>
       <input type="text" id="loginNick" placeholder="Nick_Name" autocomplete="username" maxlength="32" required>
-      <input type="password" id="loginPassword" placeholder="Пароль" autocomplete="current-password" minlength="8" maxlength="100" required>
+      <input type="password" id="loginPassword" placeholder="Пароль" autocomplete="current-password" minlength="8" maxlength="64" required>
       <button type="submit" class="btn btn-outline">Войти</button>
       <div id="loginLockMsg" class="login-lock hidden" role="alert" aria-live="polite" style="text-align:center;font-size:12.5px;font-weight:600;line-height:1.5;color:#ff8fa3"></div>
     </form>
@@ -48,7 +48,7 @@
       <label>Игровой Nick_Name</label>
       <input type="text" id="applyNick" placeholder="Например: Ivan_Petrov" autocomplete="off" maxlength="32" required>
       <label>ВКонтакте (ссылка или ID)</label>
-      <input type="text" id="applyVk" placeholder="https://vk.com/id123456 или @nick" inputmode="url" autocomplete="off" maxlength="300">
+      <input type="text" id="applyVk" placeholder="https://vk.com/id123456 или @nick" inputmode="url" autocomplete="off" maxlength="120">
       <label style="display:flex;align-items:center;gap:8px;margin:0">
         <input type="checkbox" id="applyNoVk" style="width:auto;margin:0">
         <span>Нету ВК — войти через Discord</span>
@@ -59,7 +59,7 @@
       </div>
       <small style="color:var(--muted);line-height:1.4">Укажите ВК или Discord — хотя бы одно поле обязательно.</small>
       <label>Придумайте пароль (минимум 8 символов)</label>
-      <input type="password" id="applyPassword" placeholder="Не менее 8 символов" autocomplete="new-password" minlength="8" maxlength="100" required>
+      <input type="password" id="applyPassword" placeholder="Не менее 8 символов" autocomplete="new-password" minlength="8" maxlength="64" required>
       <label>Ваша должность</label>
       <select id="applyRole"></select>
       <button type="submit" class="btn btn-primary">Отправить заявку</button>
@@ -118,6 +118,6 @@
 <div id="modalRoot" class="modal-overlay hidden"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<script type="module" src="script.js?v=20261226-discord"></script>
+<script type="module" src="script.js?v=20261226-hardening"></script>
 </body>
 </html>
