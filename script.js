@@ -150,7 +150,7 @@ const CHECK_STATUSES = ['Запланирована','Проведяется','�
 
 /* ============================  СЛОЙ ХРАНЕНИЯ  ============================ */
 const CLOUD_KEYS = Object.freeze([
-  'accessRequests', 'helpRequests', 'lawsuits', 'checks', 'checkReports',
+  'accessRequests', 'helpRequests', 'passwordResetCodes', 'lawsuits', 'checks', 'checkReports',
   'weeklyReports', 'orgQuestions',
   'judges', 'insp', 'admins', 'announcements', 'chatTickets', 'strikeTasks',
   'revokedUsers', 'logs', 'nextIds'
@@ -204,6 +204,7 @@ const SEED = {
   ],
   strikeTasks: [],
   helpRequests: [],
+  passwordResetCodes: [],
   revokedUsers: [],
   checkReports: [],
   weeklyReports: [],
@@ -848,6 +849,7 @@ function initAuthScreen() {
 
   $('#helpModBtn').addEventListener('click', openHelpModal);
   $('#helpModBtn2').addEventListener('click', openHelpModal);
+  $('#passwordRecoveryBtn').addEventListener('click', openPasswordRecoveryModal);
 
   // Восстановление сессии: принимаем только корректный объект пользователя
   const saved = localStorage.getItem('gosPortal_session');
@@ -866,6 +868,161 @@ function initAuthScreen() {
   if (pending) { showPending(pending); return; }
   showScreen('authScreen');
   refreshLoginLocks();
+}
+
+function openPasswordRecoveryModal() {
+  let recoveryNick = '';
+  openModal(
+    '<h3>Восстановление доступа</h3>' +
+    '<p class="modal-sub">Укажите Nick_Name и Discord. Следящий проверит заявку и отправит одноразовый код вам в Discord.</p>' +
+    '<form id="passwordResetRequestForm">' +
+      '<label style="font-size:12px;color:var(--muted)">Игровой Nick_Name</label>' +
+      '<input type="text" id="passwordResetNick" maxlength="32" placeholder="Nick_Name" required>' +
+      '<label style="font-size:12px;color:var(--muted)">Discord (username или ID)</label>' +
+      '<input type="text" id="passwordResetDiscord" maxlength="100" placeholder="username или Discord ID" required>' +
+      '<div class="modal-actions"><button type="submit" class="btn btn-primary">Запросить одноразовый код</button></div>' +
+    '</form>' +
+    '<div id="passwordResetStep2" class="hidden">' +
+      '<p class="modal-sub">Запрос принят. После получения кода от следящего введите его и задайте новый пароль.</p>' +
+      '<form id="passwordResetCompleteForm">' +
+        '<label style="font-size:12px;color:var(--muted)">Одноразовый код</label>' +
+        '<input type="text" id="passwordResetCode" maxlength="10" placeholder="GOS-492810" autocomplete="one-time-code" required>' +
+        '<label style="font-size:12px;color:var(--muted)">Новый пароль (минимум 8 символов)</label>' +
+        '<input type="password" id="passwordResetNewPassword" minlength="8" maxlength="100" autocomplete="new-password" required>' +
+        '<div class="modal-actions"><button type="submit" class="btn btn-primary">Восстановить доступ и войти</button></div>' +
+      '</form>' +
+    '</div>'
+  );
+
+  $('#passwordResetRequestForm').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
+      return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
+    }
+    const nick = clip($('#passwordResetNick').value.trim(), 32);
+    const discordInput = $('#passwordResetDiscord').value.trim();
+    const discord = normalizeDiscordContact(discordInput);
+    if (!NICK_PATTERN.test(nick)) return toast('Проверьте формат ника Nick_Name', 'err');
+    if (!discordInput || !discord) return toast('Укажите корректный Discord username или ID.', 'err');
+    if (!checkCooldown('password_reset_' + nick.toLowerCase())) return;
+    const requests = DB.get('helpRequests', []);
+    if (requests.length >= 500) return toast('Достигнут лимит обращений (500)', 'err');
+    const request = {
+      id: nextId('help'),
+      type: 'password_reset',
+      nick,
+      discord,
+      message: 'Запрос восстановления пароля через Discord.',
+      status: 'open',
+      time: Date.now(),
+      reply: ''
+    };
+    requests.push(request);
+    if (await DB.set('helpRequests', requests) === false) {
+      localStorage.removeItem('gosPortal_cooldown_password_reset_' + nick.toLowerCase());
+      return;
+    }
+    recoveryNick = nick;
+    $('#passwordResetRequestForm').classList.add('hidden');
+    $('#passwordResetStep2').classList.remove('hidden');
+    $('#passwordResetCode').focus();
+  });
+
+  $('#passwordResetCompleteForm').addEventListener('submit', async event => {
+    event.preventDefault();
+    const password = $('#passwordResetNewPassword').value;
+    if (password.length < PASSWORD_MIN_LENGTH || password.length > 100) {
+      return toast('Пароль должен содержать от ' + PASSWORD_MIN_LENGTH + ' до 100 символов.', 'err');
+    }
+    await completePasswordRecovery(
+      recoveryNick,
+      $('#passwordResetCode').value.trim().toUpperCase(),
+      password
+    );
+  });
+}
+
+async function completePasswordRecovery(nick, code, newPassword) {
+  if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
+    return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
+  }
+  if (!NICK_PATTERN.test(nick) || !/^GOS-\d{6}$/.test(code)) {
+    return toast('Проверьте Nick_Name и формат кода GOS-123456.', 'err');
+  }
+  const guardId = loginGuardId(nick);
+  const remainingLock = getLoginLockRemaining(guardId);
+  if (remainingLock > 0) {
+    refreshLoginLocks();
+    return toast('Слишком много попыток. Попробуйте через ' + formatLockTime(remainingLock), 'err');
+  }
+  if (isRevokedUser(nick)) {
+    return toast('Для этого ника нет активного доступа. Обратитесь к следящему.', 'err');
+  }
+
+  const resetCodes = DB.get('passwordResetCodes', []);
+  const resetRecord = resetCodes.find(item =>
+    item && typeof item.nick === 'string' &&
+    item.nick.trim().toLowerCase() === nick.toLowerCase());
+  if (!resetRecord || !Number.isFinite(Number(resetRecord.expiresAt)) ||
+      Number(resetRecord.expiresAt) <= Date.now() ||
+      !isHexString(resetRecord.salt, 32) || !isHexString(resetRecord.codeHash, 64)) {
+    return failUserLogin(guardId, nick, 'Код неверный или срок его действия истёк.');
+  }
+  let suppliedHash;
+  try { suppliedHash = await textHash(code, resetRecord.salt); }
+  catch {
+    return toast('Не удалось проверить код. Откройте сайт по HTTPS и попробуйте снова.', 'err');
+  }
+  if (suppliedHash !== resetRecord.codeHash.toLowerCase()) {
+    return failUserLogin(guardId, nick, 'Код неверный или срок его действия истёк.');
+  }
+
+  let latestRequests = DB.get('accessRequests', []);
+  const account = latestRequests.find(item =>
+    item && typeof item.nick === 'string' &&
+    item.nick.trim().toLowerCase() === nick.toLowerCase() &&
+    item.status === 'approved');
+  if (!account || !ROLES.some(item => item.name === account.role) || isRevokedUser(nick)) {
+    return toast('Для этого ника нет активного доступа. Обратитесь к следящему.', 'err');
+  }
+
+  const newSalt = makeSalt();
+  let passwordHash;
+  try { passwordHash = await textHash(newPassword, newSalt); }
+  catch {
+    return toast('Не удалось защитить новый пароль. Откройте сайт по HTTPS и попробуйте снова.', 'err');
+  }
+
+  const remainingCodes = resetCodes.filter(item => item !== resetRecord);
+  if (await DB.set('passwordResetCodes', remainingCodes) === false) {
+    return toast('Не удалось подтвердить одноразовый код в Firebase. Попробуйте снова.', 'err');
+  }
+  latestRequests = DB.get('accessRequests', []);
+  const latestAccount = latestRequests.find(item =>
+    item && typeof item.nick === 'string' &&
+    item.nick.trim().toLowerCase() === nick.toLowerCase() &&
+    item.status === 'approved');
+  if (!latestAccount || !ROLES.some(item => item.name === latestAccount.role) || isRevokedUser(nick)) {
+    if (await DB.set('passwordResetCodes', resetCodes) === false) {
+      console.error('[PasswordRecovery] Не удалось восстановить код после изменения учётной записи.');
+    }
+    return toast('Доступ изменился во время восстановления. Обратитесь к следящему.', 'err');
+  }
+  latestAccount.passwordSalt = newSalt;
+  latestAccount.passwordHash = passwordHash;
+  if (await DB.set('accessRequests', latestRequests) === false) {
+    if (await DB.set('passwordResetCodes', resetCodes) === false) {
+      console.error('[PasswordRecovery] Не удалось восстановить код после ошибки сохранения пароля.');
+    }
+    return toast('Не удалось сохранить новый пароль в Firebase. Попробуйте снова.', 'err');
+  }
+
+  clearLoginGuard(guardId);
+  closeModal();
+  if (!enterApp({ nick: latestAccount.nick, role: latestAccount.role })) {
+    return toast('Пароль изменён, но вход не выполнен. Войдите с новым паролем.', 'err');
+  }
+  toast('Доступ восстановлен. Вы вошли в портал.', 'ok');
 }
 
 function showScreen(id) {
@@ -3387,31 +3544,123 @@ function renderHelpDesk(root) {
   const items = (DB.get('helpRequests', []) || []).slice().sort((a, b) => b.time - a.time);
   root.innerHTML =
     '<div class="page-head"><h2>' + esc(SECTION_ACCESS.helpDesk.title) + '</h2><p>Обращения пользователей с экрана входа.</p></div>' +
-    (items.length ? items.map(h =>
-      '<div class="panel glass" data-id="' + esc(h.id) + '">' +
+    (items.length ? items.map(h => {
+      const isPasswordReset = h.type === 'password_reset';
+      return '<div class="panel glass" data-id="' + esc(h.id) + '">' +
         '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
         '<b style="font-family:Montserrat">' + esc(h.nick) + '</b>' +
+        (isPasswordReset ? '<span class="badge violet">Восстановление пароля</span>' : '') +
         '<span class="status-pill ' + (h.status === 'open' ? 'pending' : 'approved') + '">' + (h.status === 'open' ? 'Открыт' : 'Отвечен') + '</span>' +
         '<span class="muted" style="font-size:11.5px">' + new Date(h.time).toLocaleString('ru-RU') + '</span></div>' +
-        '<p style="font-size:13.5px;line-height:1.6;margin-bottom:12px">' + esc(h.message) + '</p>' +
+        (isPasswordReset
+          ? '<p style="font-size:13.5px;line-height:1.6;margin-bottom:12px">Discord для связи: <b>' + esc(h.discord || 'Не указан') + '</b></p>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"><button type="button" class="btn btn-primary btn-sm generate-reset-code">Сгенерировать код входа</button></div>'
+          : '<p style="font-size:13.5px;line-height:1.6;margin-bottom:12px">' + esc(h.message) + '</p>') +
         (h.reply ? '<div style="font-size:13px;background:rgba(45,212,167,.08);border:1px solid rgba(45,212,167,.25);border-radius:10px;padding:10px 14px"><b style="color:var(--ok)">Ответ:</b> ' + esc(h.reply) + '</div>'
          : '<div style="display:flex;gap:8px"><input type="text" class="help-reply" maxlength="1000" placeholder="Ваш ответ..."><button class="btn btn-ok btn-sm send-reply">Ответить</button></div>') +
-      '</div>'
-    ).join('') : '<div class="panel glass empty-state">Обращений нет</div>');
+      '</div>';
+    }).join('') : '<div class="panel glass empty-state">Обращений нет</div>');
 
   root.querySelectorAll('.panel[data-id]').forEach(panel => {
-    const id = Number(panel.dataset.id);
+    const id = panel.dataset.id;
+    panel.querySelector('.generate-reset-code')?.addEventListener('click', () => {
+      generatePasswordResetCode(id);
+    });
     panel.querySelector('.send-reply')?.addEventListener('click', () => {
       if (!hasFullAccess()) return;
       const text = clip(panel.querySelector('.help-reply').value.trim(), 1000);
       if (!text) return toast('Введите ответ', 'err');
       const list = DB.get('helpRequests', []);
-      const h = list.find(x => x.id === id);
+      const h = list.find(x => String(x.id) === String(id));
       if (!h) return toast('Обращение не найдено', 'err');
       h.reply = text; h.status = 'answered'; DB.set('helpRequests', list);
       toast('Ответ отправлен', 'ok'); renderHelpDesk(root); updateNavBadges();
     });
   });
+}
+
+async function generatePasswordResetCode(helpRequestId) {
+  if (!hasFullAccess()) return;
+  if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
+    return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
+  }
+  const request = (DB.get('helpRequests', []) || []).find(item =>
+    String(item.id) === String(helpRequestId) && item.type === 'password_reset');
+  if (!request || !NICK_PATTERN.test(String(request.nick || ''))) {
+    return toast('Запрос восстановления не найден или содержит некорректный ник.', 'err');
+  }
+  const discord = normalizeDiscordContact(request.discord);
+  if (!discord) return toast('В запросе не указан корректный Discord для связи.', 'err');
+  if (isRevokedUser(request.nick)) {
+    return toast('У пользователя отозван доступ. Сначала рассмотрите его новую заявку.', 'err');
+  }
+  const account = (DB.get('accessRequests', []) || []).find(item =>
+    item && typeof item.nick === 'string' &&
+    item.nick.trim().toLowerCase() === request.nick.trim().toLowerCase() &&
+    item.status === 'approved' && ROLES.some(role => role.name === item.role));
+  if (!account) return toast('Одобренный аккаунт с таким ником не найден.', 'err');
+
+  let code;
+  try {
+    const random = new Uint32Array(1);
+    crypto.getRandomValues(random);
+    code = 'GOS-' + String(random[0] % 1000000).padStart(6, '0');
+  } catch {
+    return toast('Не удалось безопасно сгенерировать код. Откройте сайт по HTTPS.', 'err');
+  }
+  let salt;
+  let codeHash;
+  try {
+    salt = makeSalt();
+    codeHash = await textHash(code, salt);
+  } catch {
+    return toast('Не удалось защитить одноразовый код.', 'err');
+  }
+
+  const previousCodes = DB.get('passwordResetCodes', []);
+  const now = Date.now();
+  const normalizedNick = request.nick.trim().toLowerCase();
+  const nextCodes = previousCodes.filter(item =>
+    !item || typeof item.nick !== 'string' ||
+    (item.nick.trim().toLowerCase() !== normalizedNick && Number(item.expiresAt) > now));
+  nextCodes.push({
+    id: now,
+    requestId: request.id,
+    nick: request.nick,
+    salt,
+    codeHash,
+    createdAt: now,
+    expiresAt: now + 30 * 60 * 1000
+  });
+  if (await DB.set('passwordResetCodes', nextCodes) === false) {
+    if (await DB.set('passwordResetCodes', previousCodes) === false) {
+      console.error('[PasswordRecovery] Не удалось восстановить прежние коды после ошибки сохранения.');
+    }
+    return toast('Не удалось сохранить код в Firebase. Попробуйте снова.', 'err');
+  }
+
+  openModal(
+    '<h3>Одноразовый код входа</h3>' +
+    '<p class="modal-sub">Передайте код игроку в Discord: <b>' + esc(discord) + '</b>. Код действует 30 минут и аннулирует предыдущий код этого ника.</p>' +
+    '<input type="text" id="generatedPasswordResetCode" value="' + esc(code) + '" readonly aria-label="Одноразовый код">' +
+    '<div class="modal-actions">' +
+      '<button type="button" class="btn btn-outline" id="copyPasswordResetCode">Скопировать код</button>' +
+      '<button type="button" class="btn btn-primary" id="closePasswordResetCode">Готово</button>' +
+    '</div>'
+  );
+  $('#copyPasswordResetCode').addEventListener('click', async () => {
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('Clipboard API недоступен');
+      await navigator.clipboard.writeText(code);
+      toast('Код скопирован', 'ok');
+    } catch (error) {
+      console.error('[PasswordRecovery] Не удалось скопировать одноразовый код:', error);
+      const input = $('#generatedPasswordResetCode');
+      input.select();
+      toast('Не удалось скопировать автоматически. Код выделен для ручного копирования.', 'info');
+    }
+  });
+  $('#closePasswordResetCode').addEventListener('click', closeModal);
 }
 
 /* ============================  ЛОГИ ДЕЙСТВИЙ  ============================ */
