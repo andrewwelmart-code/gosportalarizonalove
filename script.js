@@ -101,11 +101,14 @@ const ROLES = [
 
 const FULL_ACCESS = ROLES.filter(r => r.full).map(r => r.name);
 const GOVERNANCE_ROLES = ['Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp'];
+const CHECK_REPORT_ROLES = [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'];
 
 // Какой раздел какие роли видят
 const SECTION_ACCESS = {
   lawsuits:    { title: 'Справочник по искам',  roles: [...FULL_ACCESS, 'Судья'],                              edit: true },
   checks:      { title: 'График проверок',      roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Сотрудник отдела Insp'], edit: true },
+  checkReports:{ title: 'Отчётность по проверкам', roles: CHECK_REPORT_ROLES, edit: true },
+  weeklyReports:{ title: 'Еженедельная отчётность', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES], edit: true },
   orgQuestions:{ title: 'Вопросы к проверкам организациям', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Сотрудник отдела Insp'], edit: true },
   judges:      { title: 'Список Судей',         roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Судья'], edit: true },
   insp:        { title: 'Список сотрудников Insp', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Сотрудник отдела Insp'], edit: true },
@@ -122,6 +125,8 @@ const NAV_ICONS = {
   dashboard:  '<path d="M3 12l9-9 9 9"/><path d="M5 10v10h14V10"/>',
   lawsuits:   '<path d="M12 3v18"/><path d="M5 7l7-4 7 4v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10z"/>',
   checks:     '<path d="M8 2v4M16 2v4"/><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M3 10h18"/>',
+  checkReports: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="m9 10 2 2 4-4"/>',
+  weeklyReports: '<path d="M3 4h18v17H3z"/><path d="M16 2v4M8 2v4M3 9h18M7 13h3M7 17h3M14 13h3"/>',
   orgQuestions: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2h6v2"/><path d="M9.5 10.5a2.5 2.5 0 0 1 5 .3c0 1.6-2.5 2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.6" fill="currentColor"/>',
   judges:     '<path d="M12 3l2 5h5l-4 4 1.5 5.5L12 15l-4.5 2.5L9 12 5 8h5z"/>',
   insp:       '<circle cx="11" cy="7" r="4"/><path d="M4 21v-2a7 7 0 0 1 14 0v2"/><path d="M16 3l4 4M20 3l-4 4"/>',
@@ -139,7 +144,8 @@ const CHECK_STATUSES = ['Запланирована','Проведяется','�
 
 /* ============================  СЛОЙ ХРАНЕНИЯ  ============================ */
 const CLOUD_KEYS = Object.freeze([
-  'accessRequests', 'helpRequests', 'lawsuits', 'checks', 'orgQuestions',
+  'accessRequests', 'helpRequests', 'lawsuits', 'checks', 'checkReports',
+  'weeklyReports', 'orgQuestions',
   'judges', 'insp', 'admins', 'announcements', 'chatTickets', 'strikeTasks',
   'logs', 'nextIds'
 ]);
@@ -192,6 +198,8 @@ const SEED = {
   ],
   strikeTasks: [],
   helpRequests: [],
+  checkReports: [],
+  weeklyReports: [],
   lawsuits: [
     { id: 1, title: 'Принятие иска (постановление суда)', category: 'Окружной суд', body: '[center][b][color=#FF0000]ОКРУЖНОЙ СУД ОКРУГА БЛЭЙН[/color][/b]\n[b]штат Сан-Андреас[/b][/center]\n\n[b]ИСТЕЦ:[/b] Nick_Name\n[b]ОТВЕТЧИК:[/b] Nick_Name\n[b]ДАТА ПОДАЧИ:[/b] ДД.ММ.ГГГГ\n\n[hr][/hr]\n\nЗаседание состоялось. Выслушав стороны и изучив представленные доказательства, суд\n[b]ПОСТАНОВИЛ:[/b]\n\n1. Иск Nick_Name к Nick_Name удовлетворить полностью.\n2. Взыскать с ответчика компенсацию в размере $______ в пользу истца.\n3. Решение вступает в законную силу с момента его опубликования.\n\n[hr][/hr]\n\n[b]Судья Окружного суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' },
     { id: 2, title: 'Отказ в принятии иска (определение)', category: 'Окружной суд', body: '[center][b][color=#FF0000]ОКРУЖНОЙ СУД ОКРУГА БЛЭЙН[/color][/b]\n[b]штат Сан-Андреас[/b][/center]\n\n[b]ИСТЕЦ:[/b] Nick_Name\n[b]ОТВЕТЧИК:[/b] Nick_Name\n\n[hr][/hr]\n\nРассмотрев иск и приложенные материалы, суд установил, что заявленные требования не соответствуют правилам подачи исков (отсутствуют доказательства / неверное оформление / истёк срок давности).\n\nНа основании изложенного суд\n[b]ОПРЕДЕЛИЛ:[/b]\n\n1. Возвратить иск заявителю без рассмотрения.\n2. Разъяснить истцу право на повторное обращение после устранения недостатков.\n\n[hr][/hr]\n\n[b]Судья Окружного суда:[/b] Nick_Name\n[b]Подпись:[/b] _______' },
@@ -929,18 +937,22 @@ function updateNavBadges() {
   const reqList = DB.get('accessRequests', []);
   const helpList = DB.get('helpRequests', []);
   const strikeTasks = DB.get('strikeTasks', []);
+  const weeklyReports = DB.get('weeklyReports', []);
   const pendingCount = (Array.isArray(reqList) ? reqList : []).filter(r => r && r.status === 'pending').length;
   const helpCount = (Array.isArray(helpList) ? helpList : []).filter(h => h && h.status === 'open').length;
   const strikeTaskCount = (Array.isArray(strikeTasks) ? strikeTasks : []).filter(task =>
     task && (task.status === 'На рассмотрении' ||
       (task.status === 'Выполняется' && task.proofReviewStatus === 'pending'))
   ).length;
+  const weeklyReportCount = (Array.isArray(weeklyReports) ? weeklyReports : [])
+    .filter(report => report && report.status === 'На проверке').length;
   document.querySelectorAll('.nav-item').forEach(el => {
     el.querySelector('.nav-badge')?.remove();
     let count = 0;
     if (el.dataset.key === 'accessReq' && hasAccess('accessReq')) count = pendingCount;
     if (el.dataset.key === 'helpDesk' && hasAccess('helpDesk')) count = helpCount;
     if (el.dataset.key === 'strikeTasks' && hasFullAccess()) count = strikeTaskCount;
+    if (el.dataset.key === 'weeklyReports' && hasFullAccess()) count = weeklyReportCount;
     if (count > 0) el.insertAdjacentHTML('beforeend', '<span class="nav-badge">' + count + '</span>');
   });
 }
@@ -964,7 +976,8 @@ function render() {
   }
   document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.key === section));
   const renderers = {
-    lawsuits: renderLawsuits, checks: renderChecks, orgQuestions: renderOrgQuestions, judges: renderStaff,
+    lawsuits: renderLawsuits, checks: renderChecks, checkReports: renderCheckReports,
+    weeklyReports: renderWeeklyReports, orgQuestions: renderOrgQuestions, judges: renderStaff,
     insp: renderStaff, admins: renderStaff, chat: renderChat,
     accessReq: renderAccessRequests, strikeTasks: renderStrikeTasks,
     allUsers: renderAllUsers, helpDesk: renderHelpDesk, logs: renderLogs
@@ -1650,6 +1663,471 @@ function saveCell(id, col, val) {
   if (col === 'status' && !CHECK_STATUSES.includes(value)) return;
   const list = DB.get('checks', []); const row = list.find(x => x.id === id);
   if (row) { row[col] = value; DB.set('checks', list); toast('Сохранено', 'ok'); }
+}
+
+const REPORT_SCORES = [0, 1, 2, 3, 4, 5];
+const WEEKLY_REPORT_STATUSES = ['На проверке', 'Проверено', 'На доработку'];
+
+function localDateKey(date) {
+  return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') +
+    '-' + String(date.getDate()).padStart(2, '0');
+}
+
+function getCurrentWeekPeriod(reference = new Date()) {
+  const start = new Date(reference.getFullYear(), reference.getMonth(),
+    reference.getDate() - ((reference.getDay() + 6) % 7));
+  const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6);
+  const startKey = localDateKey(start);
+  const endKey = localDateKey(end);
+  return {
+    start: startKey,
+    end: endKey,
+    label: formatReportDate(startKey) + ' — ' + formatReportDate(endKey)
+  };
+}
+
+function getWeekEndKey(startKey) {
+  const parts = String(startKey || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(part => !Number.isInteger(part))) return '';
+  return localDateKey(new Date(parts[0], parts[1] - 1, parts[2] + 6));
+}
+
+function formatReportDate(dateKey) {
+  const parts = String(dateKey || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(part => !Number.isInteger(part))) return '—';
+  return new Date(parts[0], parts[1] - 1, parts[2]).toLocaleDateString('ru-RU');
+}
+
+function normalizeHttpsUrl(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  try {
+    const url = new URL(text);
+    if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) return '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+function normalizeHttpsLinks(value) {
+  const entries = String(value || '').split(/\r?\n/).map(link => link.trim()).filter(Boolean);
+  if (!entries.length || entries.length > 10) return null;
+  const links = entries.map(normalizeHttpsUrl);
+  return links.every(Boolean) ? Array.from(new Set(links)) : null;
+}
+
+function reportLinksHtml(links) {
+  const values = Array.isArray(links) ? links : [links];
+  const safeLinks = values.map(normalizeHttpsUrl).filter(Boolean);
+  if (!safeLinks.length) return '—';
+  return safeLinks.map((link, index) =>
+    '<a href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">Ссылка ' + (index + 1) + '</a>'
+  ).join('<br>');
+}
+
+function reportId(prefix) {
+  return prefix + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+}
+
+function isReportScore(value) {
+  return value !== null && value !== undefined && value !== '' &&
+    Number.isInteger(Number(value)) && REPORT_SCORES.includes(Number(value));
+}
+
+function canEditCheckReport(report) {
+  return hasFullAccess() || Boolean(state.user && report &&
+    typeof report.authorNick === 'string' &&
+    report.authorNick.toLowerCase() === state.user.nick.toLowerCase());
+}
+
+function renderCheckReports(root) {
+  if (!hasAccess('checkReports')) return;
+  const records = DB.get('checkReports', []);
+  const data = Array.isArray(records) ? records : [];
+  const period = getCurrentWeekPeriod();
+  const view = root.dataset.checkReportsView === 'archive' ? 'archive' : 'week';
+  const currentReports = data.filter(item =>
+    item && item.kind === 'report' && item.weekStart === period.start);
+  const weekArchive = data.find(item =>
+    item && item.kind === 'archive' && item.weekStart === period.start);
+
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.checkReports.title) + '</h2>' +
+      '<p>Результаты проверок организаций за текущую неделю и архив завершённых недель.</p></div>' +
+    '<div class="ls-toolbar glass" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">' +
+      '<button type="button" class="btn ' + (view === 'week' ? 'btn-primary' : 'btn-outline') + '" data-check-report-view="week">Эта неделя</button>' +
+      '<button type="button" class="btn ' + (view === 'archive' ? 'btn-primary' : 'btn-outline') + '" data-check-report-view="archive">Архив</button>' +
+    '</div>' +
+    (view === 'week'
+      ? '<div class="page-head" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+          '<div><h3>Неделя ' + esc(formatReportDate(period.start)) + ' — ' + esc(formatReportDate(period.end)) + '</h3></div>' +
+          '<div class="actions">' +
+            (!weekArchive ? '<button type="button" class="btn btn-primary btn-sm" id="addCheckReport">Добавить отчёт / проверку</button>' : '') +
+            (hasFullAccess() ? '<button type="button" class="btn btn-outline btn-sm" id="closeCheckReportWeek"' +
+              (!currentReports.length || weekArchive ? ' disabled' : '') + '>Закрыть неделю (перенести в Архив)</button>' : '') +
+          '</div></div>' +
+          (weekArchive ? '<div class="panel glass">Эта неделя уже закрыта и находится в архиве.</div>' : '') +
+          '<div class="table-wrap"><table><thead><tr><th>День</th><th>Организация</th><th>Проверяющий</th><th>Оценка</th><th>Доказательства</th><th>Комментарий</th><th></th></tr></thead><tbody>' +
+            WEEK_DAYS.map(day => {
+              const dayReports = currentReports.filter(report => report.day === day);
+              if (!dayReports.length) {
+                return '<tr><td>' + esc(day) + '</td><td colspan="6" class="muted">Отчётов нет</td></tr>';
+              }
+              return dayReports.map(report => {
+                const actions = !weekArchive && canEditCheckReport(report)
+                  ? '<button type="button" class="btn btn-outline btn-sm edit-check-report" data-id="' + esc(report.id) + '">Изменить</button>'
+                  : '—';
+                return '<tr><td>' + esc(day) + '</td><td>' + esc(report.organization || '') + '</td>' +
+                  '<td>' + esc(report.inspector || '') + '</td><td>' + esc(report.score) + '/5</td>' +
+                  '<td>' + reportLinksHtml(report.evidence) + '</td>' +
+                  '<td style="white-space:pre-wrap">' + esc(report.comment || '—') + '</td><td>' + actions + '</td></tr>';
+              }).join('');
+            }).join('') +
+          '</tbody></table></div>'
+      : renderCheckReportArchive(data, period.start));
+
+  root.querySelectorAll('[data-check-report-view]').forEach(button => {
+    button.addEventListener('click', () => {
+      root.dataset.checkReportsView = button.dataset.checkReportView;
+      renderCheckReports(root);
+    });
+  });
+  root.querySelector('#addCheckReport')?.addEventListener('click', () => openCheckReportModal(null));
+  root.querySelector('#closeCheckReportWeek')?.addEventListener('click', async () => {
+    if (!hasFullAccess()) return;
+    const latest = DB.get('checkReports', []);
+    const currentPeriod = getCurrentWeekPeriod();
+    if (latest.some(item => item && item.kind === 'archive' && item.weekStart === currentPeriod.start)) {
+      return toast('Эта неделя уже закрыта.', 'info');
+    }
+    const reports = latest.filter(item =>
+      item && item.kind === 'report' && item.weekStart === currentPeriod.start);
+    if (!reports.length) return toast('На этой неделе пока нет отчётов для архива.', 'info');
+    const archive = {
+      kind: 'archive',
+      id: reportId('check-archive'),
+      weekStart: currentPeriod.start,
+      weekEnd: currentPeriod.end,
+      weekLabel: currentPeriod.label,
+      reports: reports.map(report => ({ ...report })),
+      closedAt: Date.now(),
+      closedBy: state.user.nick
+    };
+    const remaining = latest.filter(item =>
+      !item || item.kind !== 'report' || item.weekStart !== currentPeriod.start);
+    remaining.push(archive);
+    if (await DB.set('checkReports', remaining) === false) return;
+    logAction('Закрыл неделю отчётности по проверкам: ' + archive.weekLabel);
+    toast('Отчёты перенесены в архив.', 'ok');
+    renderCheckReports(root);
+  });
+  root.querySelectorAll('.edit-check-report').forEach(button => {
+    button.addEventListener('click', () => {
+      const report = DB.get('checkReports', []).find(item =>
+        item && item.kind === 'report' && String(item.id) === String(button.dataset.id));
+      if (report) openCheckReportModal(report);
+    });
+  });
+}
+
+function renderCheckReportArchive(data, currentWeekStart) {
+  const archives = data.filter(item => item && item.kind === 'archive').map(item => ({
+    weekStart: item.weekStart,
+    weekEnd: item.weekEnd || getWeekEndKey(item.weekStart),
+    reports: Array.isArray(item.reports)
+      ? item.reports.filter(report => report && typeof report === 'object')
+      : [],
+    closed: true
+  }));
+  const archivedStarts = new Set(archives.map(item => item.weekStart));
+  const unclosed = new Map();
+  data.filter(item => item && item.kind === 'report' &&
+    typeof item.weekStart === 'string' && item.weekStart < currentWeekStart &&
+    !archivedStarts.has(item.weekStart)).forEach(report => {
+      const reports = unclosed.get(report.weekStart) || [];
+      reports.push(report);
+      unclosed.set(report.weekStart, reports);
+    });
+  unclosed.forEach((reports, weekStart) => archives.push({
+    weekStart, weekEnd: getWeekEndKey(weekStart), reports, closed: false
+  }));
+  archives.sort((a, b) => String(b.weekStart).localeCompare(String(a.weekStart)));
+  if (!archives.length) return '<div class="panel glass empty-state">Архив пока пуст.</div>';
+  return archives.map(archive =>
+    '<details class="panel glass" style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:700">' +
+      esc(formatReportDate(archive.weekStart)) + ' — ' + esc(formatReportDate(archive.weekEnd)) +
+      ' · ' + archive.reports.length + ' отчётов' +
+      (!archive.closed ? ' · неделя не закрыта' : '') + '</summary>' +
+      '<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>День</th><th>Организация</th><th>Проверяющий</th><th>Оценка</th><th>Доказательства</th><th>Комментарий</th></tr></thead><tbody>' +
+        archive.reports.map(report =>
+          '<tr><td>' + esc(report.day || '') + '</td><td>' + esc(report.organization || '') + '</td>' +
+          '<td>' + esc(report.inspector || '') + '</td><td>' + esc(report.score) + '/5</td>' +
+          '<td>' + reportLinksHtml(report.evidence) + '</td>' +
+          '<td style="white-space:pre-wrap">' + esc(report.comment || '—') + '</td></tr>'
+        ).join('') +
+      '</tbody></table></div></details>'
+  ).join('');
+}
+
+function openCheckReportModal(existing) {
+  if (!hasAccess('checkReports')) return;
+  if (existing && !canEditCheckReport(existing)) return toast('Нет доступа к редактированию этого отчёта.', 'err');
+  const period = getCurrentWeekPeriod();
+  const values = existing || {};
+  openModal(
+    '<h3>' + (existing ? 'Редактировать отчёт / проверку' : 'Новый отчёт / проверка') + '</h3>' +
+    '<form id="checkReportForm">' +
+      '<label style="font-size:12px;color:var(--muted)">День недели</label>' +
+      '<select id="checkReportDay">' + WEEK_DAYS.map(day =>
+        '<option' + (day === values.day ? ' selected' : '') + '>' + esc(day) + '</option>').join('') + '</select>' +
+      '<label style="font-size:12px;color:var(--muted)">Организация</label>' +
+      '<input type="text" id="checkReportOrganization" maxlength="150" value="' + esc(values.organization || '') + '" placeholder="Название любой организации" required>' +
+      '<label style="font-size:12px;color:var(--muted)">Проверяющий</label>' +
+      '<input type="text" id="checkReportInspector" maxlength="100" value="' + esc(values.inspector || state.user.nick) + '" required>' +
+      '<label style="font-size:12px;color:var(--muted)">Оценка</label>' +
+      '<select id="checkReportScore">' + REPORT_SCORES.map(score =>
+        '<option value="' + score + '"' + (isReportScore(values.score) && Number(values.score) === score ? ' selected' : '') + '>' + score + '/5</option>').join('') + '</select>' +
+      '<label style="font-size:12px;color:var(--muted)">Ссылка на доказательства / фрапс (HTTPS)</label>' +
+      '<input type="text" id="checkReportEvidence" maxlength="1000" value="' + esc(values.evidence || '') + '" placeholder="https://..." >' +
+      '<label style="font-size:12px;color:var(--muted)">Комментарий</label>' +
+      '<textarea id="checkReportComment" maxlength="2000" placeholder="Комментарий к проверке...">' + esc(values.comment || '') + '</textarea>' +
+      '<div class="modal-actions"><button type="button" class="btn btn-outline" id="cancelM">Отмена</button>' +
+      '<button type="submit" class="btn btn-primary">Сохранить отчёт</button></div></form>'
+  );
+  $('#cancelM')?.addEventListener('click', closeModal);
+  $('#checkReportForm')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!hasAccess('checkReports') || (existing && !canEditCheckReport(existing))) return;
+    if (getCurrentWeekPeriod().start !== period.start) {
+      return toast('Неделя изменилась. Откройте форму заново для текущего периода.', 'err');
+    }
+    const latest = DB.get('checkReports', []);
+    if (latest.some(item => item && item.kind === 'archive' && item.weekStart === period.start)) {
+      return toast('Эта неделя уже закрыта для новых отчётов.', 'err');
+    }
+    const day = $('#checkReportDay').value;
+    const organization = clip($('#checkReportOrganization').value.trim(), 150);
+    const inspector = clip($('#checkReportInspector').value.trim(), 100);
+    const score = Number($('#checkReportScore').value);
+    const evidenceInput = clip($('#checkReportEvidence').value.trim(), 1000);
+    const evidence = evidenceInput ? normalizeHttpsUrl(evidenceInput) : '';
+    const comment = clip($('#checkReportComment').value.trim(), 2000);
+    if (!WEEK_DAYS.includes(day) || !organization || !inspector ||
+        !Number.isInteger(score) || !REPORT_SCORES.includes(score)) {
+      return toast('Заполните организацию, проверяющего и корректную оценку.', 'err');
+    }
+    if (evidenceInput && !evidence) return toast('Ссылка на доказательства должна начинаться с https://.', 'err');
+    const now = Date.now();
+    if (existing) {
+      const target = latest.find(item =>
+        item && item.kind === 'report' && String(item.id) === String(existing.id));
+      if (!target || target.weekStart !== period.start || !canEditCheckReport(target)) {
+        return toast('Отчёт уже изменён или недоступен.', 'err');
+      }
+      Object.assign(target, { day, organization, inspector, score, evidence, comment, updatedAt: now });
+    } else {
+      if (latest.filter(item => item && item.kind === 'report' && item.weekStart === period.start).length >= 500) {
+        return toast('Достигнут лимит отчётов за неделю (500).', 'err');
+      }
+      latest.push({
+        kind: 'report', id: reportId('check-report'), weekStart: period.start, day,
+        organization, inspector, score, evidence, comment,
+        authorNick: state.user.nick, authorRole: state.user.role, createdAt: now, updatedAt: now
+      });
+    }
+    if (await DB.set('checkReports', latest) === false) return;
+    logAction((existing ? 'Изменил' : 'Добавил') + ' отчёт по проверке: ' + organization + ' (' + day + ')');
+    closeModal();
+    toast('Отчёт сохранён.', 'ok');
+    renderCheckReports($('#mainContent'));
+  });
+}
+
+function renderWeeklyReports(root) {
+  if (!hasAccess('weeklyReports')) return;
+  const isModerator = hasFullAccess();
+  const leaders = getAllApprovedUsers().filter(user => GOVERNANCE_ROLES.includes(user.role));
+  if (!isModerator && state.user && !leaders.some(user =>
+    user.nick.toLowerCase() === state.user.nick.toLowerCase())) {
+    leaders.push({ nick: state.user.nick, role: state.user.role });
+  }
+  leaders.sort((a, b) => a.nick.localeCompare(b.nick, 'ru'));
+  let selectedNick = isModerator ? (root.dataset.weeklyReportsNick || '') : state.user.nick;
+  if (!leaders.some(user => user.nick.toLowerCase() === selectedNick.toLowerCase())) {
+    selectedNick = leaders.length ? leaders[0].nick : '';
+  }
+  root.dataset.weeklyReportsNick = selectedNick;
+  const selectedLeader = leaders.find(user => user.nick.toLowerCase() === selectedNick.toLowerCase());
+  const allReports = DB.get('weeklyReports', []);
+  const reports = (Array.isArray(allReports) ? allReports : [])
+    .filter(report => report && typeof report.leaderNick === 'string' &&
+      report.leaderNick.toLowerCase() === selectedNick.toLowerCase())
+    .sort((a, b) => (Number(b.submittedAt) || 0) - (Number(a.submittedAt) || 0));
+  const period = getCurrentWeekPeriod();
+  const currentReport = reports.find(report => report.weekStart === period.start);
+  const tabs = leaders.map(leader =>
+    '<button type="button" class="btn ' +
+      (leader.nick.toLowerCase() === selectedNick.toLowerCase() ? 'btn-primary' : 'btn-outline') +
+      '" data-weekly-leader="' + esc(leader.nick) + '">' + esc(leader.nick) + ' · ' + esc(leader.role) + '</button>'
+  ).join('');
+  const formHtml = !isModerator && selectedLeader &&
+    (!currentReport || currentReport.status === 'На доработку')
+    ? renderWeeklyReportForm(currentReport, period)
+    : (!isModerator && currentReport && currentReport.status === 'На проверке'
+      ? '<div class="panel glass">Отчёт за эту неделю отправлен и ожидает проверки.</div>'
+      : '');
+
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.weeklyReports.title) + '</h2>' +
+      '<p>Еженедельные отчёты руководителей и их проверка следящими.</p></div>' +
+    '<div class="ls-toolbar glass" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">' +
+      (tabs || '<span class="muted">Нет одобренных руководителей.</span>') + '</div>' +
+    (selectedLeader ? '<h3 style="margin-bottom:12px">' + esc(selectedLeader.nick) + ' · ' + esc(selectedLeader.role) + '</h3>' : '') +
+    formHtml +
+    (reports.length ? reports.map(report => renderWeeklyReportCard(report, isModerator)).join('') :
+      '<div class="panel glass empty-state">Еженедельных отчётов пока нет.</div>');
+
+  root.querySelectorAll('[data-weekly-leader]').forEach(button => {
+    button.addEventListener('click', () => {
+      if (!hasFullAccess()) return;
+      root.dataset.weeklyReportsNick = button.dataset.weeklyLeader;
+      renderWeeklyReports(root);
+    });
+  });
+  bindWeeklyReportForm(root, currentReport, period);
+  root.querySelectorAll('.weekly-review-form').forEach(form => {
+    form.querySelectorAll('[data-review-status]').forEach(button => {
+      button.addEventListener('click', async () => {
+        if (!hasFullAccess()) return;
+        const status = button.dataset.reviewStatus;
+        if (!['Проверено', 'На доработку'].includes(status)) return;
+        const scoreValue = form.querySelector('.weekly-review-score').value;
+        if (!/^[0-5]$/.test(scoreValue)) {
+          return toast('Выставьте оценку от 0/5 до 5/5.', 'err');
+        }
+        const score = Number(scoreValue);
+        const latest = DB.get('weeklyReports', []);
+        const target = latest.find(report =>
+          report && String(report.id) === String(form.dataset.reportId));
+        if (!target) return toast('Отчёт не найден или уже изменён.', 'err');
+        target.score = score;
+        target.reviewerComment = clip(form.querySelector('.weekly-review-comment').value.trim(), 2000);
+        target.status = status;
+        target.reviewedBy = state.user.nick;
+        target.reviewedAt = Date.now();
+        target.updatedAt = Date.now();
+        if (await DB.set('weeklyReports', latest) === false) return;
+        logAction(status + ' еженедельный отчёт ' + target.leaderNick);
+        toast(status === 'Проверено' ? 'Отчёт проверен.' : 'Отчёт отправлен на доработку.', 'ok');
+        renderWeeklyReports(root);
+        updateNavBadges();
+      });
+    });
+  });
+}
+
+function renderWeeklyReportForm(existing, period) {
+  const links = Array.isArray(existing?.evidenceLinks) ? existing.evidenceLinks.join('\n') : '';
+  return '<form id="weeklyReportForm" class="panel glass" data-week-start="' + esc(period.start) + '" style="margin-bottom:14px">' +
+    '<h3 style="margin-bottom:10px">' + (existing ? 'Отправить отчёт на доработку повторно' : 'Новый отчёт за неделю') + '</h3>' +
+    '<label style="font-size:12px;color:var(--muted)">Период недели</label>' +
+    '<input type="text" value="' + esc(formatReportDate(period.start) + ' — ' + formatReportDate(period.end)) + '" readonly>' +
+    '<label style="font-size:12px;color:var(--muted)">Проделанная работа по пунктам</label>' +
+    '<textarea class="weekly-report-work" maxlength="5000" placeholder="1. ...&#10;2. ..." required>' + esc(existing?.work || '') + '</textarea>' +
+    '<label style="font-size:12px;color:var(--muted)">Ссылки на доказательства (HTTPS, по одной на строку)</label>' +
+    '<textarea class="weekly-report-evidence" maxlength="3000" placeholder="https://..." required>' + esc(links) + '</textarea>' +
+    '<button type="submit" class="btn btn-primary">' + (existing ? 'Отправить повторно' : 'Отправить еженедельный отчёт') + '</button></form>';
+}
+
+function renderWeeklyReportCard(report, isModerator) {
+  const status = WEEKLY_REPORT_STATUSES.includes(report.status) ? report.status : 'На проверке';
+  const badgeClass = status === 'Проверено' ? 'approved' : status === 'На доработку' ? 'rejected' : 'pending';
+  const period = report.weekLabel || (formatReportDate(report.weekStart) + ' — ' + formatReportDate(report.weekEnd));
+  return '<article class="panel glass" style="margin-bottom:12px">' +
+    '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">' +
+      '<b>' + esc(period) + '</b><span class="status-pill ' + badgeClass + '">' + esc(status) + '</span>' +
+      (isReportScore(report.score) ? '<span>Оценка: <b>' + esc(report.score) + '/5</b></span>' : '') +
+    '</div>' +
+    '<p style="white-space:pre-wrap;margin-top:10px"><b>Проделанная работа:</b><br>' + esc(report.work || '') + '</p>' +
+    '<p style="margin-top:8px"><b>Доказательства:</b> ' + reportLinksHtml(report.evidenceLinks) + '</p>' +
+    (report.reviewerComment ? '<p style="white-space:pre-wrap;margin-top:8px"><b>Комментарий следящего:</b> ' + esc(report.reviewerComment) + '</p>' : '') +
+    (report.reviewedBy ? '<p class="muted" style="margin-top:6px">Проверил: ' + esc(report.reviewedBy) + '</p>' : '') +
+    (isModerator ? '<form class="weekly-review-form" data-report-id="' + esc(report.id) + '" style="margin-top:12px">' +
+      '<label style="font-size:12px;color:var(--muted)">Оценка</label>' +
+      '<select class="weekly-review-score"><option value="" disabled' +
+        (isReportScore(report.score) ? '' : ' selected') + '>Выберите балл</option>' +
+        REPORT_SCORES.map(score => '<option value="' + score + '"' +
+          (isReportScore(report.score) && Number(report.score) === score ? ' selected' : '') + '>' + score + '/5</option>').join('') +
+      '</select>' +
+      '<label style="font-size:12px;color:var(--muted)">Комментарий следящего</label>' +
+      '<textarea class="weekly-review-comment" maxlength="2000" placeholder="Комментарий или рекомендации...">' +
+        esc(report.reviewerComment || '') + '</textarea>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button type="button" class="btn btn-ok btn-sm" data-review-status="Проверено">Проверено</button>' +
+        '<button type="button" class="btn btn-outline btn-sm" data-review-status="На доработку">На доработку</button>' +
+      '</div></form>' : '') +
+    '</article>';
+}
+
+function bindWeeklyReportForm(root, existing, period) {
+  const form = root.querySelector('#weeklyReportForm');
+  if (!form) return;
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!state.user || hasFullAccess() || !hasAccess('weeklyReports') ||
+        state.user.nick.toLowerCase() !== root.dataset.weeklyReportsNick.toLowerCase()) return;
+    const currentPeriod = getCurrentWeekPeriod();
+    if (form.dataset.weekStart !== currentPeriod.start || period.start !== currentPeriod.start) {
+      return toast('Неделя изменилась. Обновите форму и отправьте отчёт за текущий период.', 'err');
+    }
+    const work = clip(form.querySelector('.weekly-report-work').value.trim(), 5000);
+    const evidenceLinks = normalizeHttpsLinks(form.querySelector('.weekly-report-evidence').value);
+    if (!work) return toast('Опишите проделанную работу.', 'err');
+    if (!evidenceLinks) return toast('Укажите от 1 до 10 корректных HTTPS-ссылок, по одной на строку.', 'err');
+    const cooldownKey = 'weeklyReport_' + state.user.nick.toLowerCase() + '_' + period.start;
+    if (!checkCooldown(cooldownKey)) return;
+    const latest = DB.get('weeklyReports', []);
+    let target = existing
+      ? latest.find(report => report && String(report.id) === String(existing.id))
+      : null;
+    const now = Date.now();
+    if (target) {
+      if (target.status !== 'На доработку' ||
+          String(target.leaderNick || '').toLowerCase() !== state.user.nick.toLowerCase()) {
+        return toast('Этот отчёт уже отправлен или недоступен для повторной отправки.', 'err');
+      }
+      Object.assign(target, {
+        work, evidenceLinks, status: 'На проверке', score: null,
+        reviewerComment: '', reviewedBy: '', reviewedAt: null, updatedAt: now, submittedAt: now
+      });
+    } else {
+      if (latest.length >= 5000) return toast('Достигнут лимит еженедельных отчётов.', 'err');
+      target = {
+        id: reportId('weekly-report'),
+        leaderNick: state.user.nick,
+        leaderRole: state.user.role,
+        weekStart: period.start,
+        weekEnd: period.end,
+        weekLabel: period.label,
+        work, evidenceLinks,
+        status: 'На проверке',
+        score: null,
+        reviewerComment: '',
+        submittedAt: now,
+        updatedAt: now
+      };
+      latest.push(target);
+    }
+    if (await DB.set('weeklyReports', latest) === false) {
+      localStorage.removeItem('gosPortal_cooldown_' + cooldownKey);
+      return;
+    }
+    logAction('Отправил еженедельный отчёт: ' + state.user.nick + ' (' + period.label + ')');
+    toast('Еженедельный отчёт отправлен на проверку.', 'ok');
+    renderWeeklyReports(root);
+    updateNavBadges();
+  });
 }
 
 /* ============================  СПИСКИ ПЕРСОНАЛА  ============================ */
