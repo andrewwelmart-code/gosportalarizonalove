@@ -100,25 +100,23 @@ const ROLES = [
 ];
 
 const FULL_ACCESS = ROLES.filter(r => r.full).map(r => r.name);
+const GOVERNANCE_ROLES = ['Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp'];
 
 // Какой раздел какие роли видят
 const SECTION_ACCESS = {
   lawsuits:    { title: 'Справочник по искам',  roles: [...FULL_ACCESS, 'Судья'],                              edit: true },
-  checks:      { title: 'График проверок',      roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
-  orgQuestions:{ title: 'Вопросы к проверкам организациям', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
-  judges:      { title: 'Список Судей',         roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья'], edit: true },
-  insp:        { title: 'Список сотрудников Insp', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
-  admins:      { title: 'Список Администрации', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Судья', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
-  chat:        { title: 'Связь со следящими',   roles: ['Судья', 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'], edit: true },
+  checks:      { title: 'График проверок',      roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Сотрудник отдела Insp'], edit: true },
+  orgQuestions:{ title: 'Вопросы к проверкам организациям', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Сотрудник отдела Insp'], edit: true },
+  judges:      { title: 'Список Судей',         roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Судья'], edit: true },
+  insp:        { title: 'Список сотрудников Insp', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Сотрудник отдела Insp'], edit: true },
+  admins:      { title: 'Список Администрации', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Судья', 'Сотрудник отдела Insp'], edit: true },
+  chat:        { title: 'Связь со следящими',   roles: ['Судья', ...GOVERNANCE_ROLES, 'Сотрудник отдела Insp', ...FULL_ACCESS], edit: true },
   accessReq:   { title: 'Заявки на доступ',     roles: FULL_ACCESS,                                            edit: true },
-  strikeTasks: { title: 'Запрос задания на снятие выговора', roles: [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Судья'], edit: true },
+  strikeTasks: { title: 'Запрос задания на снятие выговора', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Судья'], edit: true },
   allUsers:    { title: 'Весь список',          roles: ROLES.map(r => r.name),                                 edit: true },
   helpDesk:    { title: 'Помощь модерации',     roles: FULL_ACCESS,                                            edit: true },
   logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false }
 };
-
-// Следящие (полный доступ) тоже видят чат — в режиме ответов
-SECTION_ACCESS.chat.roles = [...SECTION_ACCESS.chat.roles, ...FULL_ACCESS];
 
 const NAV_ICONS = {
   dashboard:  '<path d="M3 12l9-9 9 9"/><path d="M5 10v10h14V10"/>',
@@ -270,11 +268,12 @@ function ensureSeedAccounts() {
 seedIfEmpty();
 ensureSeedAccounts();
 
-function nextId(key) {
+function nextId(key, persist = true) {
   const store = DB.get('nextIds', { ...SEED.nextIds });
   const id = Number.isSafeInteger(Number(store[key])) ? Number(store[key]) : 100;
   store[key] = id + 1;
-  DB.set('nextIds', store);
+  if (persist) DB.set('nextIds', store);
+  else writeLocalData('nextIds', store);
   return id;
 }
 
@@ -605,7 +604,7 @@ function initAuthScreen() {
       return;
     }
     if (autoApproved) {
-      const rosterSynced = await syncUserRoleRoster(newReq, role);
+      const rosterSynced = (await syncUserToRoleList(newReq)).ok;
       if (enterApp({ nick, role })) {
         toast(rosterSynced
           ? 'Доступ подтверждён через r-arrow. Добро пожаловать!'
@@ -1679,25 +1678,73 @@ async function removeUserFromRoleRosters(nick) {
   return { removed, saved: results.every(result => result !== false) };
 }
 
-async function syncUserRoleRoster(user, role) {
-  if (!user || typeof user.nick !== 'string' || !user.nick.trim()) return false;
-  const { removed, saved: removalsSaved } = await removeUserFromRoleRosters(user.nick);
-  const section = rosterSectionForRole(role);
-  if (!section) return removalsSaved;
+async function syncUserToRoleList(userObj, persist = true) {
+  if (!userObj || userObj.status !== 'approved' ||
+      typeof userObj.nick !== 'string' || !userObj.nick.trim()) {
+    return { ok: true, changed: false, sections: [] };
+  }
 
-  const previous = removed[section].find(Boolean) ||
-    ROLE_ROSTER_SECTIONS.reduce((found, key) => found || removed[key].find(Boolean), null);
-  const people = DB.get(section, []);
-  const card = {
-    id: previous && previous.id !== undefined ? previous.id : nextId(section),
-    nick: user.nick,
-    role,
-    vk: clip(String(user.vk_url || user.vk || (previous && previous.vk) || ''), 100),
-    discord: clip(String(user.discord_id || user.discord || (previous && previous.discord) || ''), 100),
-    strikes: Math.min(3, Math.max(0, Math.floor(Number(previous && previous.strikes) || 0)))
+  const normalizedNick = userObj.nick.trim().toLowerCase();
+  const previousLists = Object.fromEntries(ROLE_ROSTER_SECTIONS.map(section =>
+    [section, DB.get(section, [])]));
+  const previousCards = ROLE_ROSTER_SECTIONS
+    .flatMap(section => previousLists[section].filter(person =>
+      person && typeof person.nick === 'string' && person.nick.toLowerCase() === normalizedNick));
+  const previous = previousCards.find(person => person.vk || person.discord) || previousCards[0];
+  const updatedLists = Object.fromEntries(ROLE_ROSTER_SECTIONS.map(section =>
+    [section, previousLists[section].filter(person =>
+      !person || typeof person.nick !== 'string' || person.nick.toLowerCase() !== normalizedNick)]));
+  const section = rosterSectionForRole(userObj.role);
+
+  if (section) {
+    const discord = userObj.discord_id || userObj.discord ||
+      (previousCards.find(person => person.discord) || {}).discord || '';
+    const vk = userObj.vk_url || userObj.vk ||
+      (previousCards.find(person => person.vk) || {}).vk || '';
+    updatedLists[section].push({
+      ...(previous || {}),
+      id: previous && previous.id !== undefined ? previous.id : nextId(section, persist),
+      nick: userObj.nick,
+      role: userObj.role,
+      vk: clip(String(vk), 100),
+      discord: clip(String(discord), 100),
+      strikes: Math.min(3, Math.max(0, Math.floor(Number(previous && previous.strikes) || 0)))
+    });
+  }
+
+  const changedSections = ROLE_ROSTER_SECTIONS.filter(key =>
+    JSON.stringify(previousLists[key]) !== JSON.stringify(updatedLists[key]));
+  if (!changedSections.length) return { ok: true, changed: false, sections: [] };
+
+  if (!persist) {
+    changedSections.forEach(key => writeLocalData(key, updatedLists[key]));
+    return { ok: true, changed: true, sections: changedSections };
+  }
+
+  const results = await Promise.all(changedSections.map(key => DB.set(key, updatedLists[key])));
+  return {
+    ok: results.every(result => result !== false),
+    changed: true,
+    sections: changedSections
   };
-  people.push(card);
-  return (await DB.set(section, people)) !== false && removalsSaved;
+}
+
+async function syncApprovedUsersToRoleLists(users = DB.get('accessRequests', [])) {
+  const previousNextIds = JSON.stringify(DB.get('nextIds', { ...SEED.nextIds }));
+  const changedSections = new Set();
+  const approved = Array.isArray(users) ? users.filter(user =>
+    user && user.status === 'approved') : [];
+  for (const user of approved) {
+    const result = await syncUserToRoleList(user, false);
+    if (!result.ok) return false;
+    result.sections.forEach(section => changedSections.add(section));
+  }
+  const writes = Array.from(changedSections, section => DB.set(section, DB.get(section, [])));
+  if (JSON.stringify(DB.get('nextIds', { ...SEED.nextIds })) !== previousNextIds) {
+    writes.push(DB.set('nextIds', DB.get('nextIds', { ...SEED.nextIds })));
+  }
+  const results = await Promise.all(writes);
+  return results.every(result => result !== false);
 }
 
 function renderStaff(root, section) {
@@ -1849,7 +1896,7 @@ async function setReqStatus(id, status, root, role) {
   if (status === 'approved') target.role = approvedRole;
   if (await DB.set('accessRequests', latest) === false) return;
   const rosterSynced = status === 'approved'
-    ? await syncUserRoleRoster(target, approvedRole)
+    ? (await syncUserToRoleList(target)).ok
     : true;
   logAction((status === 'approved' ? 'Одобрил заявку: ' : 'Отклонил заявку: ') + r.nick + ' (' + (status === 'approved' ? approvedRole : r.role) + ')');
   if (status === 'approved' && !rosterSynced) logAction('Не удалось полностью обновить списки должностей для ' + target.nick);
@@ -2318,8 +2365,10 @@ function openUserContactsModal(id) {
     const target = requests.find(r => r && String(r.id) === String(user.id));
     if (target) Object.assign(target, contacts);
     if (await DB.set('accessRequests', requests) === false) return;
+    const rosterSync = target ? await syncUserToRoleList(target) : { ok: true };
     closeModal();
-    toast('Контакты сохранены', 'ok');
+    toast(rosterSync.ok ? 'Контакты сохранены' : 'Контакты сохранены, но список должностей обновился не полностью',
+      rosterSync.ok ? 'ok' : 'err');
     render();
   });
 }
@@ -2550,6 +2599,7 @@ async function syncRArrowSocial(root, silent = false) {
       if (changedFields.includes('discord_id')) discordUpdatedUsers.add(userId);
       if (changedFields.includes('vk_url')) vkUpdatedUsers.add(userId);
     }
+    if (updatedUsers.size && !(await syncApprovedUsersToRoleLists())) failed++;
     if (root.isConnected && root.querySelector('#allUsersBody')) paintAllUsers(root);
     const summary = 'Получено руководителей: ' + leaders.length +
       '. Обновлены контакты у ' + updatedUsers.size + ' участников (Discord: ' +
@@ -2610,7 +2660,7 @@ function openRoleChangeModal(id) {
     if (!target) return toast('Пользователь не найден', 'err');
     target.role = newRole;
     if (await DB.set('accessRequests', latest) === false) return;
-    const rosterSynced = await syncUserRoleRoster(target, newRole);
+    const rosterSynced = (await syncUserToRoleList(target)).ok;
     logAction('Изменил роль пользователя ' + user.nick + ': ' + user.role + ' → ' + newRole);
     if (!rosterSynced) logAction('Не удалось полностью обновить списки должностей для ' + target.nick);
     closeModal();
@@ -2817,6 +2867,7 @@ function createCloudSync() {
   let isPolling = false;
   let started = false;
   let ready = false;
+  let roleListsInitialized = false;
 
   function restoreFirebaseArrays(value) {
     if (Array.isArray(value)) return value.map(restoreFirebaseArrays);
@@ -2916,6 +2967,7 @@ function createCloudSync() {
     isPolling = true;
     const requestStartedAt = Date.now();
     let changed = false;
+    let accessRequestsChanged = false;
     try {
       const response = await fetch(CLOUD_ROOT_URL + '.json?t=' + requestStartedAt, { cache: 'no-store' });
       if (!response.ok) {
@@ -2942,13 +2994,22 @@ function createCloudSync() {
         const known = Object.prototype.hasOwnProperty.call(lastSeenJson, key)
           ? lastSeenJson[key]
           : localRaw;
+        if (key === 'accessRequests' && (localRaw !== serialized || known !== serialized)) {
+          accessRequestsChanged = true;
+        }
         if (localRaw !== serialized) writeLocalData(key, normalized.value);
         if (known !== serialized) changed = true;
         lastSeenJson[key] = serialized;
       }
 
       ready = true;
-      changed = ensureSeedAccounts() || changed;
+      const seedAccountsChanged = ensureSeedAccounts();
+      changed = seedAccountsChanged || changed;
+      if (!roleListsInitialized || accessRequestsChanged || seedAccountsChanged) {
+        const synced = await syncApprovedUsersToRoleLists();
+        if (synced) roleListsInitialized = true;
+        else console.error('[Firebase] Не удалось полностью синхронизировать пользователей со списками должностей.');
+      }
       if (pendingSessionRestore) {
         const savedSession = pendingSessionRestore;
         pendingSessionRestore = null;
