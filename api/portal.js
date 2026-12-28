@@ -1,0 +1,718 @@
+const crypto = require('node:crypto');
+
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_MAX_LENGTH = 64;
+const PASSWORD_HASH_ITERATIONS = 150000;
+const NICK_PATTERN = /^[A-Z][a-zA-Z]+_[A-Z][a-zA-Z]+$/;
+const ROLES = [
+  'Куратор ГОС', 'ГС ГОС', 'ЗГС ГОС', 'След. ГОС',
+  'ГС ЦА', 'ЗГС ЦА', 'ПС ЦА', 'След. ЦА',
+  'Губернатор', 'Вице-губернатор', 'Судья',
+  'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'
+];
+const REGISTRATION_ROLES = ROLES;
+const FULL_ACCESS_ROLES = new Set([
+  'Куратор ГОС', 'ГС ГОС', 'ЗГС ГОС', 'След. ГОС',
+  'ГС ЦА', 'ЗГС ЦА', 'ПС ЦА', 'След. ЦА'
+]);
+const ARRAY_KEYS = new Set([
+  'accessRequests', 'helpRequests', 'passwordResetCodes', 'lawsuits', 'checks',
+  'checkReports', 'orgQuestions', 'orgQuestionCategories', 'lawsuitCategories',
+  'judges', 'insp', 'admins', 'chatTickets', 'strikeTasks', 'revokedUsers', 'logs'
+]);
+const CLOUD_KEYS = new Set([
+  ...ARRAY_KEYS, 'announcements', 'nextIds'
+]);
+const PRIVILEGED_KEYS = new Set([
+  'accessRequests', 'passwordResetCodes', 'admins', 'judges', 'insp', 'revokedUsers'
+]);
+const SECRET_FIELDS = new Set([
+  'password', 'passwordhash', 'passwordsalt', 'codehash', 'salt',
+  'password_hash', 'password_salt', 'code_hash'
+]);
+const PBKDF2 = require('node:util').promisify(crypto.pbkdf2);
+const rateLimits = new Map();
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+function send(res, status, payload) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.status(status).json(payload);
+}
+
+function fail(status, error) {
+  const failure = new Error(error);
+  failure.status = status;
+  return failure;
+}
+
+function base64UrlEncode(value) {
+  return Buffer.from(value).toString('base64')
+    .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function base64UrlDecode(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(base64 + '='.repeat((4 - base64.length % 4) % 4), 'base64');
+}
+
+function getSessionSecret() {
+  const secret = String(process.env.SESSION_SECRET || '');
+  if (Buffer.byteLength(secret, 'utf8') < 32) {
+    throw fail(503, 'Server authentication is not configured.');
+  }
+  return secret;
+}
+
+function issueToken(claims) {
+  const payload = base64UrlEncode(JSON.stringify({
+    ...claims,
+    exp: Date.now() + SESSION_TTL_MS
+  }));
+  const signature = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest();
+  return payload + '.' + base64UrlEncode(signature);
+}
+
+function verifyToken(token) {
+  if (typeof token !== 'string' || token.length > 4096) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  try {
+    const expected = crypto.createHmac('sha256', getSessionSecret()).update(parts[0]).digest();
+    const supplied = base64UrlDecode(parts[1]);
+    if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return null;
+    const claims = JSON.parse(base64UrlDecode(parts[0]).toString('utf8'));
+    if (!claims || typeof claims !== 'object' ||
+        !['user', 'pending', 'founder'].includes(claims.type) || !Number.isFinite(claims.exp) ||
+        claims.exp <= Date.now() || typeof claims.nick !== 'string') return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+function getFirebaseBaseUrl() {
+  const raw = String(process.env.FIREBASE_DB_URL || '').trim();
+  const secret = String(process.env.FIREBASE_DB_SECRET || '').trim();
+  if (!raw || !secret) throw fail(503, 'Firebase server configuration is missing.');
+
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw fail(503, 'Firebase server configuration is invalid.');
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw fail(503, 'Firebase server configuration is invalid.');
+  }
+  let path = url.pathname.replace(/\/+$/, '');
+  if (path.endsWith('.json')) throw fail(503, 'Firebase server configuration is invalid.');
+  if (path.endsWith('/portalData')) path = path.slice(0, -'/portalData'.length);
+  url.pathname = path;
+  return { base: url, secret };
+}
+
+function firebaseUrl(path) {
+  const { base, secret } = getFirebaseBaseUrl();
+  const relativePath = path === '.json' ? 'portalData.json' : 'portalData/' + path.replace(/^\/+/, '');
+  const url = new URL(base);
+  url.pathname = base.pathname.replace(/\/+$/, '') + '/' + relativePath;
+  url.searchParams.set('auth', secret);
+  return url;
+}
+
+async function firebaseRequest(path, options = {}) {
+  let response;
+  try {
+    response = await fetch(firebaseUrl(path), {
+      ...options,
+      headers: { Accept: 'application/json', ...(options.headers || {}) },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch (error) {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw fail(504, 'Firebase request timed out.');
+    }
+    console.error('[Portal API] Firebase request failed:', error && error.message);
+    throw fail(502, 'Firebase is unavailable.');
+  }
+  if (!response.ok) {
+    console.error('[Portal API] Firebase returned HTTP ' + response.status + '.');
+    throw fail(502, 'Firebase is unavailable.');
+  }
+  try {
+    return await response.json();
+  } catch {
+    throw fail(502, 'Firebase returned invalid data.');
+  }
+}
+
+async function readPortalData() {
+  const value = await firebaseRequest('.json');
+  if (value === null) return {};
+  if (!isPlainObject(value)) throw fail(502, 'Portal data has an invalid format.');
+  return value;
+}
+
+async function writePortalKey(key, value) {
+  await firebaseRequest(encodeURIComponent(key) + '.json', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(value)
+  });
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function asArray(value) {
+  if (Array.isArray(value)) return value.filter(item => item !== null && item !== undefined);
+  if (!isPlainObject(value)) return [];
+  return Object.entries(value)
+    .filter(([, item]) => item !== null && item !== undefined)
+    .map(([id, item]) => isPlainObject(item) && item.id === undefined ? { ...item, id } : item);
+}
+
+function sanitize(value) {
+  if (Array.isArray(value)) return value.map(sanitize);
+  if (!isPlainObject(value)) return value;
+  const result = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (SECRET_FIELDS.has(key.toLowerCase())) continue;
+    result[key] = sanitize(item);
+  }
+  return result;
+}
+
+function publicData(data, keys) {
+  const result = {};
+  for (const key of keys) {
+    if (key === 'passwordResetCodes') {
+      result[key] = [];
+      continue;
+    }
+    result[key] = sanitize(data[key] === undefined ? null : data[key]);
+  }
+  return result;
+}
+
+function normalizeNick(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function findAccount(data, nick) {
+  const normalized = nick.toLowerCase();
+  return asArray(data.accessRequests)
+    .filter(item => item && typeof item.nick === 'string' &&
+      item.nick.trim().toLowerCase() === normalized)
+    .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0))[0] || null;
+}
+
+function isRevoked(data, nick) {
+  const normalized = nick.trim().toLowerCase();
+  return asArray(data.revokedUsers).some(item => {
+    const value = typeof item === 'string' ? item : item && item.nick;
+    return typeof value === 'string' && value.trim().toLowerCase() === normalized;
+  });
+}
+
+function isValidPasswordRecord(record) {
+  return record && /^[0-9a-f]{32}$/i.test(record.passwordSalt || '') &&
+    /^[0-9a-f]{64}$/i.test(record.passwordHash || '');
+}
+
+async function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = await PBKDF2(password, Buffer.from(salt, 'hex'), PASSWORD_HASH_ITERATIONS, 32, 'sha256');
+  return { salt, hash: hash.toString('hex') };
+}
+
+async function verifyPassword(password, record) {
+  if (!isValidPasswordRecord(record)) return false;
+  const hash = await hashPassword(password, record.passwordSalt);
+  const expected = Buffer.from(record.passwordHash, 'hex');
+  const actual = Buffer.from(hash.hash, 'hex');
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+function extractBearerToken(req) {
+  const header = req.headers && (req.headers.authorization || req.headers.Authorization);
+  const match = typeof header === 'string' && /^Bearer ([A-Za-z0-9._-]+)$/.exec(header);
+  return match ? match[1] : '';
+}
+
+function findCurrentAccount(data, claims) {
+  if (claims.type === 'founder' && claims.nick === 'Founder' &&
+      claims.role === 'Куратор ГОС') return { nick: 'Founder', role: 'Куратор ГОС', founder: true };
+  if (claims.type === 'pending') {
+    const request = findAccount(data, claims.nick);
+    return request && String(request.id) === String(claims.requestId) ? request : null;
+  }
+  const account = findAccount(data, claims.nick);
+  if (!account || account.status !== 'approved' || account.role !== claims.role ||
+      isRevoked(data, account.nick)) return null;
+  return account;
+}
+
+async function authorize(req, data) {
+  const claims = verifyToken(extractBearerToken(req));
+  if (!claims || !ROLES.includes(claims.role)) throw fail(401, 'Authentication required.');
+  const account = findCurrentAccount(data, claims);
+  if (!account) throw fail(401, 'Session is no longer valid.');
+  if (claims.type === 'pending' && !['pending', 'approved', 'rejected'].includes(account.status)) {
+    throw fail(401, 'Session is no longer valid.');
+  }
+  return { claims, account };
+}
+
+function requestBody(req) {
+  let body = req.body;
+  if (typeof body === 'string') {
+    if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) throw fail(413, 'Request body is too large.');
+    try { body = JSON.parse(body); } catch { throw fail(400, 'Invalid JSON body.'); }
+  } else if (body !== undefined && Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_BODY_BYTES) {
+    throw fail(413, 'Request body is too large.');
+  }
+  if (!isPlainObject(body)) throw fail(400, 'Invalid request body.');
+  return body;
+}
+
+function rateLimit(req, key, maximum, windowMs) {
+  const now = Date.now();
+  const forwarded = req.headers && (req.headers['x-forwarded-for'] || req.headers['X-Forwarded-For']);
+  const ip = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : 'unknown';
+  const rateKey = key + ':' + ip;
+  const record = rateLimits.get(rateKey);
+  if (!record || record.resetAt <= now) {
+    rateLimits.set(rateKey, { count: 1, resetAt: now + windowMs });
+    return;
+  }
+  record.count++;
+  if (record.count > maximum) throw fail(429, 'Too many requests. Try again later.');
+}
+
+function tokenUser(nick, role, founder = false) {
+  const session = {
+    type: founder ? 'founder' : 'user',
+    nick,
+    role
+  };
+  const token = issueToken(session);
+  const payload = JSON.parse(base64UrlDecode(token.split('.')[0]).toString('utf8'));
+  return { token, user: { nick, role, exp: payload.exp, ...(founder ? { founder: true } : {}) } };
+}
+
+function pendingUser(request) {
+  const token = issueToken({
+    type: 'pending',
+    nick: request.nick,
+    role: request.role,
+    requestId: request.id
+  });
+  const payload = JSON.parse(base64UrlDecode(token.split('.')[0]).toString('utf8'));
+  return {
+    token,
+    pending: true,
+    user: { nick: request.nick, role: request.role, exp: payload.exp },
+    request: sanitize(request)
+  };
+}
+
+function validateContact(value, maximum) {
+  return typeof value === 'string' ? value.trim().slice(0, maximum) : '';
+}
+
+function validateAccessRequests(value, current) {
+  const incoming = asArray(value);
+  if (incoming.length > 500) throw fail(400, 'Too many access requests.');
+  const existing = asArray(current);
+  const used = new Set();
+  return incoming.map(request => {
+    if (!isPlainObject(request)) throw fail(400, 'Invalid access request.');
+    const nick = normalizeNick(request.nick);
+    if (!NICK_PATTERN.test(nick) || !ROLES.includes(request.role) ||
+        !['pending', 'approved', 'rejected'].includes(request.status)) {
+      throw fail(400, 'Invalid access request.');
+    }
+    const old = existing.find(item => String(item.id) === String(request.id)) ||
+      existing.find(item =>
+        typeof item.nick === 'string' && item.nick.toLowerCase() === nick.toLowerCase());
+    const passwordSalt = /^[0-9a-f]{32}$/i.test(request.passwordSalt || '')
+      ? request.passwordSalt
+      : old && old.passwordSalt;
+    const passwordHash = /^[0-9a-f]{64}$/i.test(request.passwordHash || '')
+      ? request.passwordHash
+      : old && old.passwordHash;
+    if (!isValidPasswordRecord({ passwordSalt, passwordHash })) {
+      throw fail(400, 'Access request has no valid password credential.');
+    }
+    const id = request.id === undefined || request.id === null ? Date.now() : request.id;
+    if (used.has(String(id))) throw fail(400, 'Duplicate access request id.');
+    used.add(String(id));
+    return {
+      ...request,
+      id,
+      nick,
+      passwordSalt,
+      passwordHash,
+      vk: validateContact(request.vk || request.vk_url, 300),
+      vk_url: validateContact(request.vk_url || request.vk, 300),
+      discord: validateContact(request.discord || request.discord_id, 100),
+      discord_id: validateContact(request.discord_id || request.discord, 100),
+      time: Number.isFinite(Number(request.time)) ? Number(request.time) : Date.now()
+    };
+  });
+}
+
+function validateResetCodes(value) {
+  const codes = asArray(value);
+  if (codes.length > 500) throw fail(400, 'Too many password reset records.');
+  return codes.map(record => {
+    if (!record || !NICK_PATTERN.test(normalizeNick(record.nick)) ||
+        !/^[0-9a-f]{32}$/i.test(record.salt || '') ||
+        !/^[0-9a-f]{64}$/i.test(record.codeHash || '') ||
+        !Number.isFinite(Number(record.expiresAt))) {
+      throw fail(400, 'Invalid password reset record.');
+    }
+    return { ...record, nick: normalizeNick(record.nick) };
+  });
+}
+
+function mergeResetCodes(value, current) {
+  const submitted = validateResetCodes(value);
+  const nickSet = new Set(submitted.map(item => item.nick.toLowerCase()));
+  const now = Date.now();
+  return validateResetCodes([
+    ...asArray(current).filter(item =>
+      Number(item.expiresAt) > now && !nickSet.has(String(item.nick || '').toLowerCase())),
+    ...submitted
+  ]);
+}
+
+function allowPrivilegedWrite(key, claims) {
+  if (PRIVILEGED_KEYS.has(key) && !FULL_ACCESS_ROLES.has(claims.role)) {
+    throw fail(403, 'Full access is required to save this section.');
+  }
+}
+
+async function handleLogin(req, body) {
+  rateLimit(req, 'login', 30, 15 * 60 * 1000);
+  const nick = normalizeNick(body.nick);
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!nick || password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) {
+    throw fail(400, 'Enter a valid nickname and password.');
+  }
+
+  if (nick === 'Founder') {
+    const salt = String(process.env.FOUNDER_PASSWORD_SALT || '');
+    const hash = String(process.env.FOUNDER_PASSWORD_HASH || '');
+    if (!salt || !hash) throw fail(503, 'Founder login is not configured.');
+    if (/^[0-9a-f]{32}$/i.test(salt) && /^[0-9a-f]{64}$/i.test(hash) &&
+        await verifyPassword(password, { passwordSalt: salt, passwordHash: hash })) {
+      return { ...tokenUser('Founder', 'Куратор ГОС', true), pending: false };
+    }
+    throw fail(401, 'Invalid nickname or password.');
+  }
+  if (!NICK_PATTERN.test(nick)) throw fail(401, 'Invalid nickname or password.');
+
+  const data = await readPortalData();
+  const account = findAccount(data, nick);
+  if (!account || !await verifyPassword(password, account) || isRevoked(data, account.nick)) {
+    throw fail(401, 'Invalid nickname or password.');
+  }
+  if (account.status === 'pending') return pendingUser(account);
+  if (account.status !== 'approved' || !ROLES.includes(account.role)) {
+    throw fail(401, 'Invalid nickname or password.');
+  }
+  return { ...tokenUser(account.nick, account.role), pending: false };
+}
+
+async function handleRegister(req, body) {
+  rateLimit(req, 'register', 8, 60 * 60 * 1000);
+  const nick = normalizeNick(body.nick);
+  const password = typeof body.password === 'string' ? body.password : '';
+  const role = typeof body.role === 'string' ? body.role : '';
+  if (!NICK_PATTERN.test(nick)) throw fail(400, 'Enter a valid nickname.');
+  if (password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) {
+    throw fail(400, 'Password must contain 8 to 64 characters.');
+  }
+  if (!REGISTRATION_ROLES.includes(role)) throw fail(400, 'Choose a valid registration role.');
+  const vk = validateContact(body.vk, 300);
+  const discord = validateContact(body.discord, 100);
+  if (!vk && !discord) throw fail(400, 'Provide a VK or Discord contact.');
+
+  const data = await readPortalData();
+  if (isRevoked(data, nick)) throw fail(403, 'This account is blocked. Contact portal staff.');
+  const requests = asArray(data.accessRequests);
+  if (requests.length >= 500) throw fail(429, 'The access request limit has been reached.');
+  if (requests.some(item => item && typeof item.nick === 'string' &&
+      item.nick.toLowerCase() === nick.toLowerCase() && item.status !== 'rejected')) {
+    throw fail(409, 'An access request for this nickname already exists.');
+  }
+
+  const credential = await hashPassword(password);
+  const id = Math.max(Date.now(), ...requests.map(item => Number(item && item.id) || 0)) + 1;
+  const request = {
+    id,
+    nick,
+    role,
+    vk,
+    vk_url: vk,
+    discord,
+    discord_id: discord,
+    passwordSalt: credential.salt,
+    passwordHash: credential.hash,
+    status: 'pending',
+    time: Date.now()
+  };
+  requests.push(request);
+  await writePortalKey('accessRequests', requests);
+  return pendingUser(request);
+}
+
+async function handleSync(req) {
+  const data = await readPortalData();
+  const { claims, account } = await authorize(req, data);
+  if (claims.type === 'pending') {
+    if (account.status === 'approved' && isRevoked(data, account.nick)) {
+      throw fail(401, 'Session is no longer valid.');
+    }
+    if (account.status === 'approved' && ROLES.includes(account.role)) {
+      const active = tokenUser(account.nick, account.role);
+      return {
+        ...active,
+        pending: false,
+        data: publicData(data, CLOUD_KEYS)
+      };
+    }
+    return {
+      pending: true,
+      status: account.status,
+      data: { accessRequests: [sanitize(account)] }
+    };
+  }
+  return {
+    pending: false,
+    data: publicData(data, CLOUD_KEYS)
+  };
+}
+
+async function handleSave(req, body) {
+  const key = typeof body.key === 'string' ? body.key : '';
+  if (!CLOUD_KEYS.has(key)) throw fail(400, 'Unknown portal section.');
+  const data = await readPortalData();
+  const { claims } = await authorize(req, data);
+  if (!['user', 'founder'].includes(claims.type)) throw fail(403, 'An approved account is required.');
+  allowPrivilegedWrite(key, claims);
+  let value = body.value;
+  if (key === 'accessRequests') {
+    value = validateAccessRequests(value, data.accessRequests);
+  } else if (key === 'passwordResetCodes') {
+    value = mergeResetCodes(value, data.passwordResetCodes);
+  } else if (ARRAY_KEYS.has(key)) {
+    value = asArray(value);
+  } else if (key === 'announcements' && typeof value !== 'string') {
+    throw fail(400, 'Announcement must be text.');
+  } else if (key === 'nextIds' && !isPlainObject(value)) {
+    throw fail(400, 'Invalid id counters.');
+  }
+  await writePortalKey(key, value);
+  return { ok: true };
+}
+
+async function handleProfile(req, body) {
+  const data = await readPortalData();
+  const { claims, account } = await authorize(req, data);
+  if (claims.type !== 'user' || account.status !== 'approved') {
+    throw fail(403, 'An approved account is required.');
+  }
+  const vk = validateContact(body.vk, 300);
+  const discord = validateContact(body.discord, 100);
+  let passwordFields = false;
+  if (body.currentPassword || body.newPassword) {
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    if (newPassword.length < PASSWORD_MIN_LENGTH || newPassword.length > PASSWORD_MAX_LENGTH) {
+      throw fail(400, 'New password must contain 8 to 64 characters.');
+    }
+    if (!await verifyPassword(currentPassword, account)) throw fail(401, 'Current password is incorrect.');
+    const credential = await hashPassword(newPassword);
+    account.passwordSalt = credential.salt;
+    account.passwordHash = credential.hash;
+    passwordFields = true;
+  }
+  account.vk = vk;
+  account.vk_url = vk;
+  account.discord = discord;
+  account.discord_id = discord;
+  const requests = asArray(data.accessRequests).map(item =>
+    item && String(item.id) === String(account.id) ? account : item);
+  await writePortalKey('accessRequests', requests);
+
+  const section = account.role === 'Судья' ? 'judges'
+    : FULL_ACCESS_ROLES.has(account.role) ? 'admins'
+      : ['Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp',
+        'Сотрудник отдела Insp'].includes(account.role) ? 'insp' : null;
+  if (section) {
+    const currentRoster = asArray(data[section]);
+    const previous = currentRoster.find(person =>
+      person && typeof person.nick === 'string' &&
+      person.nick.trim().toLowerCase() === account.nick.trim().toLowerCase());
+    const roster = currentRoster.filter(person =>
+      !person || typeof person.nick !== 'string' ||
+      person.nick.trim().toLowerCase() !== account.nick.trim().toLowerCase());
+    roster.push({
+      ...(previous || {}),
+      id: previous && previous.id !== undefined ? previous.id : Date.now(),
+      nick: account.nick,
+      role: account.role,
+      vk,
+      discord
+    });
+    await writePortalKey(section, roster);
+  }
+  return { ok: true, account: sanitize(account), passwordChanged: passwordFields };
+}
+
+async function handleResetPassword(req, body) {
+  rateLimit(req, 'reset-password', 10, 15 * 60 * 1000);
+  const nick = normalizeNick(body.nick);
+  const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+  const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+  if (!NICK_PATTERN.test(nick) || !/^GOS-\d{6}$/.test(code) ||
+      newPassword.length < PASSWORD_MIN_LENGTH || newPassword.length > PASSWORD_MAX_LENGTH) {
+    throw fail(400, 'Invalid reset request.');
+  }
+  const data = await readPortalData();
+  const account = findAccount(data, nick);
+  const resetCodes = asArray(data.passwordResetCodes);
+  const record = resetCodes.find(item => item && typeof item.nick === 'string' &&
+    item.nick.trim().toLowerCase() === nick.toLowerCase());
+  if (!account || account.status !== 'approved' || isRevoked(data, nick) ||
+      !record || Number(record.expiresAt) <= Date.now() ||
+      !await verifyPassword(code, {
+        passwordSalt: record.salt,
+        passwordHash: record.codeHash
+      })) {
+    throw fail(401, 'The code is invalid or expired.');
+  }
+
+  const oldSalt = account.passwordSalt;
+  const oldHash = account.passwordHash;
+  const credential = await hashPassword(newPassword);
+  account.passwordSalt = credential.salt;
+  account.passwordHash = credential.hash;
+  const requests = asArray(data.accessRequests).map(item =>
+    item && String(item.id) === String(account.id) ? account : item);
+  await writePortalKey('accessRequests', requests);
+  try {
+    await writePortalKey('passwordResetCodes', resetCodes.filter(item => item !== record));
+  } catch (error) {
+    account.passwordSalt = oldSalt;
+    account.passwordHash = oldHash;
+    try { await writePortalKey('accessRequests', requests); }
+    catch { console.error('[Portal API] Failed to roll back password after reset-code write failure.'); }
+    throw error;
+  }
+  return { ...tokenUser(account.nick, account.role), pending: false };
+}
+
+async function handleGenerateResetCode(req, body) {
+  const data = await readPortalData();
+  const { claims } = await authorize(req, data);
+  if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
+  const request = asArray(data.helpRequests).find(item =>
+    item && String(item.id) === String(body.requestId) && item.type === 'password_reset');
+  if (!request || !NICK_PATTERN.test(String(request.nick || ''))) {
+    throw fail(404, 'Password reset request was not found.');
+  }
+  const discord = validateContact(request.discord, 100);
+  if (!discord) throw fail(400, 'The reset request has no Discord contact.');
+  const account = findAccount(data, request.nick);
+  if (!account || account.status !== 'approved' || isRevoked(data, request.nick)) {
+    throw fail(400, 'No active approved account was found.');
+  }
+  const random = crypto.randomInt(0, 1000000);
+  const code = 'GOS-' + String(random).padStart(6, '0');
+  const credential = await hashPassword(code);
+  const resetCodes = asArray(data.passwordResetCodes).filter(item =>
+    item && typeof item.nick === 'string' &&
+    item.nick.trim().toLowerCase() !== request.nick.trim().toLowerCase() &&
+    Number(item.expiresAt) > Date.now());
+  resetCodes.push({
+    id: Date.now(),
+    requestId: request.id,
+    nick: request.nick,
+    salt: credential.salt,
+    codeHash: credential.hash,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 30 * 60 * 1000
+  });
+  await writePortalKey('passwordResetCodes', resetCodes);
+  return { code, discord };
+}
+
+async function handlePublicRequest(req, body, type) {
+  rateLimit(req, type, type === 'help' ? 10 : 5, 60 * 60 * 1000);
+  const nick = normalizeNick(body.nick);
+  if (!NICK_PATTERN.test(nick)) throw fail(400, 'Enter a valid nickname.');
+  const data = await readPortalData();
+  const requests = asArray(data.helpRequests);
+  if (requests.length >= 500) throw fail(429, 'The request limit has been reached.');
+  const now = Date.now();
+  const id = Math.max(now, ...requests.map(item => Number(item && item.id) || 0)) + 1;
+  const request = type === 'help'
+    ? {
+      id, nick, message: validateContact(body.message, 1000),
+      status: 'open', time: now, reply: ''
+    }
+    : {
+      id, type: 'password_reset',
+      discord: validateContact(body.discord, 100),
+      message: 'Запрос восстановления пароля через Discord.',
+      status: 'open', time: now, reply: ''
+    };
+  if (type === 'help' && !request.message.trim()) throw fail(400, 'Describe the issue.');
+  if (type === 'password_reset' && !request.discord) throw fail(400, 'Provide a Discord contact.');
+  requests.push(request);
+  await writePortalKey('helpRequests', requests);
+  return { ok: true };
+}
+
+module.exports = async function handler(req, res) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return send(res, 405, { error: 'Method not allowed.' });
+  }
+
+  let action;
+  try {
+    action = new URL(req.url || '/', 'https://localhost').searchParams.get('action');
+    const body = requestBody(req);
+    getSessionSecret();
+    getFirebaseBaseUrl();
+    let result;
+    if (action === 'login') result = await handleLogin(req, body);
+    else if (action === 'register') result = await handleRegister(req, body);
+    else if (action === 'sync' && Object.keys(body).length === 0) result = await handleSync(req);
+    else if (action === 'save') result = await handleSave(req, body);
+    else if (action === 'profile') result = await handleProfile(req, body);
+    else if (action === 'reset-password') result = await handleResetPassword(req, body);
+    else if (action === 'generate-reset-code') result = await handleGenerateResetCode(req, body);
+    else if (action === 'help' || action === 'request-reset') {
+      result = await handlePublicRequest(req, body, action);
+    } else {
+      throw fail(400, 'Unsupported action.');
+    }
+    return send(res, 200, result);
+  } catch (error) {
+    const status = Number.isInteger(error && error.status) ? error.status : 500;
+    if (status === 500) console.error('[Portal API] Request failed:', error && error.message);
+    return send(res, status, {
+      error: status === 500 ? 'Portal service failed.' : error.message
+    });
+  }
+};
