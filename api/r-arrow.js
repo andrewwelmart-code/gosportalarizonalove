@@ -30,13 +30,6 @@ function findMatchingRecord(value, normalizedNick, depth = 0) {
   return null;
 }
 
-function hasPositiveAccessCheck(value, depth = 0) {
-  if (depth > 5 || value === null || typeof value !== 'object') return false;
-  if (Array.isArray(value)) return value.some(item => hasPositiveAccessCheck(item, depth + 1));
-  if (value.allowed === true || value.has_access === true || value.is_allowed === true) return true;
-  return Object.values(value).some(item => hasPositiveAccessCheck(item, depth + 1));
-}
-
 function detectedRole(record, fallback) {
   for (const field of ['rank_name', 'role_name', 'position', 'role', 'rank']) {
     const value = record && record[field];
@@ -46,6 +39,18 @@ function detectedRole(record, fallback) {
     if (typeof role === 'string' && role.trim()) return role.trim().slice(0, 80);
   }
   return fallback;
+}
+
+function socialContact(record, fields) {
+  for (const source of [record, record && record.social, record && record.contacts]) {
+    if (!source || typeof source !== 'object') continue;
+    for (const field of fields) {
+      const value = source[field];
+      if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 300);
+      if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    }
+  }
+  return '';
 }
 
 async function fetchJson(endpoint, params, token, signal) {
@@ -94,23 +99,22 @@ module.exports = async function handler(req, res) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const [judges, leaders, access] = await Promise.all([
+    const [judges, leaders] = await Promise.all([
       fetchJson('/judges', { search: nick }, token, controller.signal),
-      fetchJson('/leaders/social', { search: nick }, token, controller.signal),
-      fetchJson('/access/check', { nick }, token, controller.signal)
+      fetchJson('/leaders/social', { search: nick }, token, controller.signal)
     ]);
     const normalizedNick = nick.toLowerCase();
     const judge = findMatchingRecord(judges, normalizedNick);
     const leader = findMatchingRecord(leaders, normalizedNick);
-    const accessRecord = findMatchingRecord(access, normalizedNick);
-    const found = Boolean(judge || leader || accessRecord || hasPositiveAccessCheck(access));
-    if (!found) return send(res, 200, { found: false });
+    const record = judge || leader;
+    if (!record) return send(res, 200, { found: false });
 
-    const record = judge || leader || accessRecord;
     return send(res, 200, {
       found: true,
       nickname: String((record && (record.nickname || record.nick || record.player_nickname)) || nick).slice(0, 32),
-      detectedRole: judge ? 'Судья' : detectedRole(record, 'Участник r-arrow')
+      detectedRole: judge ? 'Судья' : detectedRole(record, ''),
+      vk: socialContact(record, ['vk_url', 'vk', 'vk_link']),
+      discord: socialContact(record, ['discord_id', 'discord', 'discord_username'])
     });
   } catch (error) {
     if (error && error.name === 'AbortError') {
