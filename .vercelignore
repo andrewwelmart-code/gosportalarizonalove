@@ -1,0 +1,7 @@
+script.raw.js
+opencode.json
+*.map
+README.md
+.git
+.gitignore
+node_modules

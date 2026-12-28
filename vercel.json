@@ -1,4 +1,14 @@
 {
+  "buildCommand": "npm run build -- --sourcemap false",
+  "routes": [
+    {
+      "src": "^/(script\\.raw\\.js|package\\.json|vercel\\.json|opencode\\.json)$",
+      "status": 404
+    },
+    {
+      "handle": "filesystem"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",

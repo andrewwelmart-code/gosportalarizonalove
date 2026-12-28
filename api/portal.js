@@ -27,8 +27,8 @@ const PRIVILEGED_KEYS = new Set([
   'accessRequests', 'passwordResetCodes', 'admins', 'judges', 'insp', 'revokedUsers'
 ]);
 const SECRET_FIELDS = new Set([
-  'password', 'passwordhash', 'passwordsalt', 'codehash', 'salt',
-  'password_hash', 'password_salt', 'code_hash'
+  'password', 'passwordhash', 'passwordsalt', 'recoverycode', 'recovery_code',
+  'codehash', 'salt', 'password_hash', 'password_salt', 'code_hash'
 ]);
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FIREBASE_DATABASE_SCOPE =
