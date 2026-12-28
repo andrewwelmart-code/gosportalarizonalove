@@ -334,7 +334,39 @@ td[contenteditable="true"]:focus { outline: 2px solid var(--violet-2); outline-o
 .person-meta { font-size: 12.5px; color: var(--muted); display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .person-meta span { display: flex; gap: 7px; align-items: center; }
 .person-meta svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--violet-2); }
-.person-actions { display: flex; gap: 8px; }
+.person-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 12px;
+}
+.person-actions .status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 12px;
+  height: 28px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.person-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+  height: 30px;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.person-actions .btn-icon { width: auto; }
 .strikes { font-weight: 700; }
 .strikes.low { color: var(--ok); } .strikes.mid { color: var(--warn); } .strikes.high { color: var(--err); }
 
