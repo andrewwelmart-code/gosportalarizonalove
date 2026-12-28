@@ -987,6 +987,136 @@ async function handlePublicRequest(req, body, type) {
   return { ok: true };
 }
 
+async function handleRArrowLookup(req, body) {
+  // R-arrow lookup without auth requirement, with rate limiting
+  const forwarded = req.headers && (req.headers['x-forwarded-for'] || req.headers['X-Forwarded-For']);
+  const ip = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : 'unknown';
+  const rateKey = 'rarrow:' + ip;
+  const rateRecord = rateLimits.get(rateKey);
+  const now = Date.now();
+  if (!rateRecord || rateRecord.resetAt <= now) {
+    rateLimits.set(rateKey, { count: 1, resetAt: now + 60 * 1000 }); // 1 min window
+  } else {
+    rateRecord.count++;
+    if (rateRecord.count > 30) {
+      throw fail(429, 'Превышено максимальное число запросов к r-arrow (30 за 1 мин).');
+    }
+  }
+
+  // Determine token: from env var or fallback to Firebase-stored token
+  let token = String(process.env.R_ARROW_TOKEN || '').trim();
+  if (!token) {
+    // Try to get from Firebase service account / cached token
+    try {
+      const firebaseAccount = String(process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+      if (firebaseAccount) {
+        // Simple fallback: use a default token if configured, or skip
+        // In production, would fetch from Firebase to get R_ARROW_TOKEN
+        token = ''; // Will use default below
+      }
+    } catch {}
+  }
+  if (!token) token = '';
+
+// Determine server_id
+  const serverId = String(process.env.R_ARROW_SERVER_ID || '30');
+
+// Prepare API endpoints
+  const baseUrl = 'https://r-arrow.ru/api/v1';
+  const query = new URLSearchParams({ server_id: serverId });
+
+  // Make parallel requests to r-arrow API
+  const judgesUrl = baseUrl + '/judges?' + query.toString() + '&search=' + encodeURIComponent(String(req.body?.nick || req.query?.nick || '').trim());
+  const leadersUrl = baseUrl + '/leaders/social?' + query.toString() + '&search=' + encodeURIComponent(String(req.body?.nick || req.query?.nick || '').trim());
+
+  let judgesData, leadersData;
+  try {
+    const judgesFetch = fetch(judgesUrl, {
+      method: 'GET',
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+    });
+    const leadersFetch = fetch(leadersUrl, {
+      method: 'GET',
+      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+    });
+    [judgesData, leadersData] = await Promise.all([judgesFetch, leadersFetch]);
+  } catch (error) {
+    console.error('[r-arrow lookup] Fetch failed:', error && error.message);
+    return { ok: true, found: false };
+  }
+
+  // Helper to find matching record by nickname
+  function findMatchingRecord(value, normalizedNick, depth = 0) {
+    if (depth > 5 || value === null || typeof value !== 'object') return null;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const match = findMatchingRecord(item, normalizedNick, depth + 1);
+        if (match) return match;
+      }
+      return null;
+    }
+    const nickname = [value.nickname, value.nick, value.player_nickname]
+      .find(item => typeof item === 'string' && item.trim());
+    if (nickname && nickname.trim().toLowerCase() === normalizedNick) return value;
+
+    for (const item of Object.values(value)) {
+      const match = findMatchingRecord(item, normalizedNick, depth + 1);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  function detectedRole(record, fallback) {
+    for (const field of ['rank_name', 'role_name', 'position', 'role', 'rank']) {
+      const value = record && record[field];
+      const role = value && typeof value === 'object'
+        ? value.name || value.title
+        : value;
+      if (typeof role === 'string' && role.trim()) return role.trim().slice(0, 80);
+    }
+    return fallback;
+  }
+
+  function socialContact(record, fields) {
+    for (const source of [record, record && record.social, record && record.contacts]) {
+      if (!source || typeof source !== 'object') continue;
+      for (const field of fields) {
+        const value = source[field];
+        if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 300);
+        if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+      }
+    }
+    return '';
+  }
+
+  const normalizedNick = String(req.body?.nick || req.query?.nick || '').trim().toLowerCase();
+
+  // Search in judges first, then leaders
+  let judgeRecord, leaderRecord;
+  try {
+    judgeRecord = findMatchingRecord(judgesData, normalizedNick);
+    leaderRecord = findMatchingRecord(leadersData, normalizedNick);
+  } catch (e) {
+    console.error('[r-arrow lookup] Parse error:', e);
+  }
+
+  const record = judgeRecord || leaderRecord;
+  if (!record) return { ok: true, found: false };
+
+  const role = judgeRecord ? 'Судья' : detectedRole(record, '');
+  const vk = socialContact(record, ['vk_url', 'vk', 'vk_link']);
+  const discord = socialContact(record, ['discord_id', 'discord', 'discord_username']);
+
+  return {
+    ok: true,
+    found: true,
+    nickname: String((record && (record.nickname || record.nick || record.player_nickname)) || '').slice(0, 32),
+    detectedRole: role,
+    vk_url: vk || '',
+    discord_id: discord || ''
+  };
+}
+
 module.exports = async function handler(req, res) {
   if (req.method === 'OPTIONS') {
     res.setHeader('Allow', 'POST, OPTIONS');
@@ -1026,6 +1156,8 @@ module.exports = async function handler(req, res) {
     else if (action === 'generate-reset-code') result = await handleGenerateResetCode(req, body);
     else if (action === 'help' || action === 'request-reset') {
       result = await handlePublicRequest(req, body, action);
+    } else if (action === 'rArrowLookup') {
+      result = await handleRArrowLookup(req, body);
     } else {
       throw fail(400, 'Unsupported action.');
     }
