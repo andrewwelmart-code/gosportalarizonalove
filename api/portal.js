@@ -31,7 +31,8 @@ const SECRET_FIELDS = new Set([
   'password_hash', 'password_salt', 'code_hash'
 ]);
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const FIREBASE_DATABASE_SCOPE = 'https://www.googleapis.com/auth/firebase.database';
+const FIREBASE_DATABASE_SCOPE =
+  'https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/firebase.database';
 const PBKDF2 = require('node:util').promisify(crypto.pbkdf2);
 const rateLimits = new Map();
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
