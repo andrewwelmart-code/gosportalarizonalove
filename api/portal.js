@@ -30,10 +30,14 @@ const SECRET_FIELDS = new Set([
   'password', 'passwordhash', 'passwordsalt', 'codehash', 'salt',
   'password_hash', 'password_salt', 'code_hash'
 ]);
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const FIREBASE_DATABASE_SCOPE = 'https://www.googleapis.com/auth/firebase.database';
 const PBKDF2 = require('node:util').promisify(crypto.pbkdf2);
 const rateLimits = new Map();
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+let cachedFirebaseToken = null;
+let firebaseTokenRequest = null;
 
 function send(res, status, payload) {
   res.setHeader('Cache-Control', 'no-store');
@@ -95,8 +99,7 @@ function verifyToken(token) {
 
 function getFirebaseBaseUrl() {
   const raw = String(process.env.FIREBASE_DB_URL || '').trim();
-  const secret = String(process.env.FIREBASE_DB_SECRET || '').trim();
-  if (!raw || !secret) throw fail(503, 'Firebase server configuration is missing.');
+  if (!raw) throw fail(503, 'Firebase server configuration is missing.');
 
   let url;
   try {
@@ -111,24 +114,128 @@ function getFirebaseBaseUrl() {
   if (path.endsWith('.json')) throw fail(503, 'Firebase server configuration is invalid.');
   if (path.endsWith('/portalData')) path = path.slice(0, -'/portalData'.length);
   url.pathname = path;
-  return { base: url, secret };
+  return url;
+}
+
+function getFirebaseServiceAccount() {
+  const raw = String(process.env.FIREBASE_SERVICE_ACCOUNT || '');
+  if (!raw) throw fail(503, 'Firebase server configuration is missing.');
+  let account;
+  try {
+    account = JSON.parse(raw);
+  } catch {
+    throw fail(503, 'Firebase service account configuration is invalid.');
+  }
+  if (!isPlainObject(account) || account.type !== 'service_account' ||
+      typeof account.client_email !== 'string' || !/^[^@\s]+@[^@\s]+$/.test(account.client_email) ||
+      typeof account.private_key !== 'string' || !account.private_key.includes('PRIVATE KEY')) {
+    throw fail(503, 'Firebase service account configuration is invalid.');
+  }
+  try {
+    return {
+      email: account.client_email,
+      privateKey: crypto.createPrivateKey(account.private_key)
+    };
+  } catch {
+    throw fail(503, 'Firebase service account configuration is invalid.');
+  }
+}
+
+function createServiceAccountAssertion(account) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payload = base64UrlEncode(JSON.stringify({
+    iss: account.email,
+    scope: FIREBASE_DATABASE_SCOPE,
+    aud: GOOGLE_TOKEN_URL,
+    iat: now,
+    exp: now + 3600
+  }));
+  const unsigned = header + '.' + payload;
+  const signature = crypto.sign('RSA-SHA256', Buffer.from(unsigned), account.privateKey);
+  return unsigned + '.' + base64UrlEncode(signature);
+}
+
+async function requestFirebaseAccessToken() {
+  const account = getFirebaseServiceAccount();
+  const assertion = createServiceAccountAssertion(account);
+  let response;
+  try {
+    response = await fetch(GOOGLE_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion
+      }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch (error) {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw fail(504, 'Firebase authentication timed out.');
+    }
+    console.error('[Portal API] Firebase authentication request failed:', error && error.message);
+    throw fail(502, 'Firebase authentication is unavailable.');
+  }
+  if (!response.ok) {
+    console.error('[Portal API] OAuth token endpoint returned HTTP ' + response.status + '.');
+    throw fail(502, 'Firebase authentication is unavailable.');
+  }
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw fail(502, 'OAuth token endpoint returned invalid data.');
+  }
+  const expiresIn = Number(payload && payload.expires_in);
+  if (!payload || typeof payload.access_token !== 'string' || !payload.access_token ||
+      !Number.isFinite(expiresIn) || expiresIn <= 0) {
+    throw fail(502, 'OAuth token endpoint returned invalid data.');
+  }
+  const expiresAt = Date.now() + Math.max(0, expiresIn - 60) * 1000;
+  cachedFirebaseToken = expiresAt > Date.now()
+    ? { value: payload.access_token, expiresAt }
+    : null;
+  return payload.access_token;
+}
+
+async function getFirebaseAccessToken() {
+  if (cachedFirebaseToken && cachedFirebaseToken.expiresAt > Date.now() + 30000) {
+    return cachedFirebaseToken.value;
+  }
+  if (firebaseTokenRequest) return firebaseTokenRequest;
+  const request = requestFirebaseAccessToken();
+  firebaseTokenRequest = request;
+  try {
+    return await request;
+  } finally {
+    if (firebaseTokenRequest === request) firebaseTokenRequest = null;
+  }
 }
 
 function firebaseUrl(path) {
-  const { base, secret } = getFirebaseBaseUrl();
+  const base = getFirebaseBaseUrl();
   const relativePath = path === '.json' ? 'portalData.json' : 'portalData/' + path.replace(/^\/+/, '');
   const url = new URL(base);
   url.pathname = base.pathname.replace(/\/+$/, '') + '/' + relativePath;
-  url.searchParams.set('auth', secret);
   return url;
 }
 
 async function firebaseRequest(path, options = {}) {
+  const accessToken = await getFirebaseAccessToken();
   let response;
   try {
     response = await fetch(firebaseUrl(path), {
       ...options,
-      headers: { Accept: 'application/json', ...(options.headers || {}) },
+      headers: {
+        Accept: 'application/json',
+        Authorization: 'Bearer ' + accessToken,
+        ...(options.headers || {})
+      },
       cache: 'no-store',
       signal: AbortSignal.timeout(10000)
     });
@@ -407,11 +514,14 @@ async function handleLogin(req, body) {
   }
 
   if (nick === 'Founder') {
-    const salt = String(process.env.FOUNDER_PASSWORD_SALT || '');
-    const hash = String(process.env.FOUNDER_PASSWORD_HASH || '');
-    if (!salt || !hash) throw fail(503, 'Founder login is not configured.');
-    if (/^[0-9a-f]{32}$/i.test(salt) && /^[0-9a-f]{64}$/i.test(hash) &&
-        await verifyPassword(password, { passwordSalt: salt, passwordHash: hash })) {
+    const founderPassword = String(process.env.FOUNDER_PASSWORD || '');
+    if (founderPassword.length < PASSWORD_MIN_LENGTH ||
+        founderPassword.length > PASSWORD_MAX_LENGTH) {
+      throw fail(503, 'Founder login is not configured.');
+    }
+    const supplied = Buffer.from(password, 'utf8');
+    const expected = Buffer.from(founderPassword, 'utf8');
+    if (supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)) {
       return { ...tokenUser('Founder', 'Куратор ГОС', true), pending: false };
     }
     throw fail(401, 'Invalid nickname or password.');
@@ -694,6 +804,7 @@ module.exports = async function handler(req, res) {
     const body = requestBody(req);
     getSessionSecret();
     getFirebaseBaseUrl();
+    getFirebaseServiceAccount();
     let result;
     if (action === 'login') result = await handleLogin(req, body);
     else if (action === 'register') result = await handleRegister(req, body);
