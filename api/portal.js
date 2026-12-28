@@ -486,33 +486,40 @@ function validateAccessRequests(value, current) {
         !['pending', 'approved', 'rejected'].includes(request.status)) {
       throw fail(400, 'Invalid access request.');
     }
-    const old = existing.find(item => String(item.id) === String(request.id)) ||
-      existing.find(item =>
-        typeof item.nick === 'string' && item.nick.toLowerCase() === nick.toLowerCase());
-    const passwordSalt = /^[0-9a-f]{32}$/i.test(request.passwordSalt || '')
+    const old = existing.find(item => item && request.id !== undefined && request.id !== null &&
+        String(item.id) === String(request.id)) ||
+      existing.find(item => item && typeof item.nick === 'string' &&
+        item.nick.trim().toLowerCase() === nick.toLowerCase()) || null;
+    const incomingValid = /^[0-9a-f]{32}$/i.test(request.passwordSalt || '') &&
+      /^[0-9a-f]{64}$/i.test(request.passwordHash || '');
+    const oldValid = old && /^[0-9a-f]{32}$/i.test(old.passwordSalt || '') &&
+      /^[0-9a-f]{64}$/i.test(old.passwordHash || '');
+    const passwordSalt = incomingValid
       ? request.passwordSalt
-      : old && old.passwordSalt;
-    const passwordHash = /^[0-9a-f]{64}$/i.test(request.passwordHash || '')
+      : oldValid ? old.passwordSalt : '';
+    const passwordHash = incomingValid
       ? request.passwordHash
-      : old && old.passwordHash;
-    if (!isValidPasswordRecord({ passwordSalt, passwordHash })) {
-      throw fail(400, 'Access request has no valid password credential.');
-    }
+      : oldValid ? old.passwordHash : '';
     const id = request.id === undefined || request.id === null ? Date.now() : request.id;
     if (used.has(String(id))) throw fail(400, 'Duplicate access request id.');
     used.add(String(id));
-    return {
+    const normalized = {
       ...request,
       id,
       nick,
-      passwordSalt,
-      passwordHash,
       vk: validateContact(request.vk || request.vk_url, 300),
       vk_url: validateContact(request.vk_url || request.vk, 300),
       discord: validateContact(request.discord || request.discord_id, 100),
       discord_id: validateContact(request.discord_id || request.discord, 100),
       time: Number.isFinite(Number(request.time)) ? Number(request.time) : Date.now()
     };
+    delete normalized.passwordSalt;
+    delete normalized.passwordHash;
+    if (passwordSalt && passwordHash) {
+      normalized.passwordSalt = passwordSalt;
+      normalized.passwordHash = passwordHash;
+    }
+    return normalized;
   });
 }
 
