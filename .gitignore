@@ -20,4 +20,5 @@ Thumbs.db
 
 .vercel
 .env*
+opencode.json
 script.raw.js

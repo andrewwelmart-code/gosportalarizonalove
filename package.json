@@ -4,10 +4,12 @@
   "version": "1.0.0",
   "scripts": {
     "dev": "vite --host",
+    "obfuscate": "javascript-obfuscator script.raw.js --output script.js",
     "build": "vite build",
     "preview": "vite preview --host"
   },
   "devDependencies": {
+    "javascript-obfuscator": "^4.1.1",
     "vite": "^5.4.0"
   }
 }
