@@ -245,7 +245,11 @@ async function firebaseRequest(path, options = {}) {
       throw fail(504, 'Firebase request timed out.');
     }
     console.error('[Portal API] Firebase request failed:', error && error.message);
-    throw fail(502, 'Firebase is unavailable.');
+    const failure = fail(502, 'Firebase is unavailable.');
+    const causeCode = error && error.cause && error.cause.code;
+    failure.code = 'FIREBASE_FETCH_FAILED' +
+      (typeof causeCode === 'string' && /^[A-Z0-9_]{1,40}$/.test(causeCode) ? '_' + causeCode : '');
+    throw failure;
   }
   if (!response.ok) {
     console.error('[Portal API] Firebase returned HTTP ' + response.status + '.');
