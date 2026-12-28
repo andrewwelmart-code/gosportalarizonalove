@@ -102,6 +102,12 @@ function verifyToken(token) {
     if (!claims || typeof claims !== 'object' ||
         !['user', 'pending', 'founder'].includes(claims.type) || !Number.isFinite(claims.exp) ||
         claims.exp <= Date.now() || typeof claims.nick !== 'string') return null;
+    if (claims.type === 'founder') {
+      if (!['Founder', 'Samuel_Sung'].includes(claims.nick) || claims.role !== 'Куратор ГОС') {
+        return null;
+      }
+      return { ...claims, founder: true, full: true };
+    }
     return claims;
   } catch {
     return null;
@@ -369,10 +375,6 @@ function extractBearerToken(req) {
 }
 
 function findCurrentAccount(data, claims) {
-  if (claims.type === 'founder' && ['Founder', 'Samuel_Sung'].includes(claims.nick) &&
-      claims.role === 'Куратор ГОС') {
-    return { nick: claims.nick, role: 'Куратор ГОС', founder: true };
-  }
   if (claims.type === 'pending') {
     const request = findAccount(data, claims.nick);
     return request && String(request.id) === String(claims.requestId) ? request : null;
@@ -383,15 +385,29 @@ function findCurrentAccount(data, claims) {
   return account;
 }
 
-async function authorize(req, data) {
+function authenticateRequest(req) {
   const claims = verifyToken(extractBearerToken(req));
   if (!claims || !ROLES.includes(claims.role)) throw fail(401, 'Authentication required.');
+  return claims;
+}
+
+function authorizeClaims(claims, data) {
+  if (claims.type === 'founder' && claims.full === true) {
+    return {
+      claims,
+      account: { nick: claims.nick, role: claims.role, founder: true, full: true }
+    };
+  }
   const account = findCurrentAccount(data, claims);
   if (!account) throw fail(401, 'Session is no longer valid.');
   if (claims.type === 'pending' && !['pending', 'approved', 'rejected'].includes(account.status)) {
     throw fail(401, 'Session is no longer valid.');
   }
   return { claims, account };
+}
+
+async function authorize(req, data) {
+  return authorizeClaims(authenticateRequest(req), data);
 }
 
 function requestBody(req) {
@@ -424,11 +440,15 @@ function tokenUser(nick, role, founder = false) {
   const session = {
     type: founder ? 'founder' : 'user',
     nick,
-    role
+    role,
+    ...(founder ? { founder: true, full: true } : {})
   };
   const token = issueToken(session);
   const payload = JSON.parse(base64UrlDecode(token.split('.')[0]).toString('utf8'));
-  return { token, user: { nick, role, exp: payload.exp, ...(founder ? { founder: true } : {}) } };
+  return {
+    token,
+    user: { nick, role, exp: payload.exp, ...(founder ? { founder: true, full: true } : {}) }
+  };
 }
 
 function pendingUser(request) {
@@ -604,8 +624,9 @@ async function handleRegister(req, body) {
 }
 
 async function handleSync(req) {
+  const claims = authenticateRequest(req);
   const data = await readPortalData();
-  const { claims, account } = await authorize(req, data);
+  const { account } = authorizeClaims(claims, data);
   if (claims.type === 'pending') {
     if (account.status === 'approved' && isRevoked(data, account.nick)) {
       throw fail(401, 'Session is no longer valid.');
@@ -633,8 +654,9 @@ async function handleSync(req) {
 async function handleSave(req, body) {
   const key = typeof body.key === 'string' ? body.key : '';
   if (!CLOUD_KEYS.has(key)) throw fail(400, 'Unknown portal section.');
+  const claims = authenticateRequest(req);
   const data = await readPortalData();
-  const { claims } = await authorize(req, data);
+  authorizeClaims(claims, data);
   if (!['user', 'founder'].includes(claims.type)) throw fail(403, 'An approved account is required.');
   allowPrivilegedWrite(key, claims);
   let value = body.value;
