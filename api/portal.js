@@ -64,11 +64,22 @@ function base64UrlDecode(value) {
 }
 
 function getSessionSecret() {
-  const secret = String(process.env.SESSION_SECRET || '');
-  if (Buffer.byteLength(secret, 'utf8') < 32) {
-    throw fail(503, 'Server authentication is not configured.');
+  const secret = String(process.env.SESSION_SECRET || '').trim();
+  if (secret) {
+    if (Buffer.byteLength(secret, 'utf8') < 32) {
+      throw fail(503, 'Server authentication is not configured.');
+    }
+    return secret;
   }
-  return secret;
+  const fallbackSource = String(process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+  if (!fallbackSource) throw fail(503, 'Server authentication is not configured.');
+  return crypto.createHmac('sha256', fallbackSource)
+    .update('gos-portal:session-secret:v1')
+    .digest('hex');
+}
+
+function sessionSignature(payload) {
+  return crypto.createHmac('sha256', getSessionSecret()).update(payload, 'utf8').digest();
 }
 
 function issueToken(claims) {
@@ -76,8 +87,7 @@ function issueToken(claims) {
     ...claims,
     exp: Date.now() + SESSION_TTL_MS
   }));
-  const signature = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest();
-  return payload + '.' + base64UrlEncode(signature);
+  return payload + '.' + base64UrlEncode(sessionSignature(payload));
 }
 
 function verifyToken(token) {
@@ -85,7 +95,7 @@ function verifyToken(token) {
   const parts = token.split('.');
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
   try {
-    const expected = crypto.createHmac('sha256', getSessionSecret()).update(parts[0]).digest();
+    const expected = sessionSignature(parts[0]);
     const supplied = base64UrlDecode(parts[1]);
     if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return null;
     const claims = JSON.parse(base64UrlDecode(parts[0]).toString('utf8'));
@@ -359,8 +369,10 @@ function extractBearerToken(req) {
 }
 
 function findCurrentAccount(data, claims) {
-  if (claims.type === 'founder' && claims.nick === 'Founder' &&
-      claims.role === 'Куратор ГОС') return { nick: 'Founder', role: 'Куратор ГОС', founder: true };
+  if (claims.type === 'founder' && ['Founder', 'Samuel_Sung'].includes(claims.nick) &&
+      claims.role === 'Куратор ГОС') {
+    return { nick: claims.nick, role: 'Куратор ГОС', founder: true };
+  }
   if (claims.type === 'pending') {
     const request = findAccount(data, claims.nick);
     return request && String(request.id) === String(claims.requestId) ? request : null;
@@ -520,18 +532,19 @@ async function handleLogin(req, body) {
     throw fail(400, 'Enter a valid nickname and password.');
   }
 
-  if (nick === 'Founder') {
-    const founderPassword = String(process.env.FOUNDER_PASSWORD || '');
-    if (founderPassword.length < PASSWORD_MIN_LENGTH ||
-        founderPassword.length > PASSWORD_MAX_LENGTH) {
-      throw fail(503, 'Founder login is not configured.');
+  const founderNick = nick.toLowerCase() === 'samuel_sung';
+  const legacyFounderAlias = nick === 'Founder';
+  if (founderNick || legacyFounderAlias) {
+    const founderPassword = String(process.env.FOUNDER_PASSWORD || '').trim();
+    if (founderPassword.length >= PASSWORD_MIN_LENGTH &&
+        founderPassword.length <= PASSWORD_MAX_LENGTH) {
+      const supplied = Buffer.from(password.trim(), 'utf8');
+      const expected = Buffer.from(founderPassword, 'utf8');
+      if (supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)) {
+        return { ...tokenUser('Samuel_Sung', 'Куратор ГОС', true), pending: false };
+      }
     }
-    const supplied = Buffer.from(password, 'utf8');
-    const expected = Buffer.from(founderPassword, 'utf8');
-    if (supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)) {
-      return { ...tokenUser('Founder', 'Куратор ГОС', true), pending: false };
-    }
-    throw fail(401, 'Invalid nickname or password.');
+    if (legacyFounderAlias) throw fail(401, 'Invalid nickname or password.');
   }
   if (!NICK_PATTERN.test(nick)) throw fail(401, 'Invalid nickname or password.');
 
