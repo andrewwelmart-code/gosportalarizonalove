@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "scripts": {
     "dev": "vite --host",
-    "obfuscate": "javascript-obfuscator script.raw.js --output script.js",
+    "obfuscate": "javascript-obfuscator script.raw.js --output script.js --compact true --string-array true --string-array-encoding rc4",
     "build": "vite build",
     "preview": "vite preview --host"
   },
