@@ -249,7 +249,9 @@ async function firebaseRequest(path, options = {}) {
   }
   if (!response.ok) {
     console.error('[Portal API] Firebase returned HTTP ' + response.status + '.');
-    throw fail(502, 'Firebase is unavailable.');
+    const failure = fail(502, 'Firebase is unavailable.');
+    failure.code = 'FIREBASE_HTTP_' + response.status;
+    throw failure;
   }
   try {
     return await response.json();
@@ -823,8 +825,8 @@ module.exports = async function handler(req, res) {
   } catch (error) {
     const status = Number.isInteger(error && error.status) ? error.status : 500;
     if (status === 500) console.error('[Portal API] Request failed:', error && error.message);
-    return send(res, status, {
-      error: status === 500 ? 'Portal service failed.' : error.message
-    });
+    const payload = { error: status === 500 ? 'Portal service failed.' : error.message };
+    if (typeof error.code === 'string') payload.code = error.code;
+    return send(res, status, payload);
   }
 };
