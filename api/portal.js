@@ -848,8 +848,20 @@ module.exports = async function handler(req, res) {
     getFirebaseBaseUrl();
     getFirebaseServiceAccount();
     let result;
-    if (action === 'login') result = await handleLogin(req, body);
-    else if (action === 'register') result = await handleRegister(req, body);
+    if (action === 'login') {
+      const login = await handleLogin(req, body);
+      if (typeof login.token !== 'string' || !isPlainObject(login.user) ||
+          typeof login.user.nick !== 'string' || typeof login.user.role !== 'string') {
+        throw fail(500, 'Login response is invalid.');
+      }
+      result = {
+        ...login,
+        ok: true,
+        sessionToken: login.token,
+        nick: login.user.nick,
+        role: login.user.role
+      };
+    } else if (action === 'register') result = await handleRegister(req, body);
     else if (action === 'sync' && Object.keys(body).length === 0) result = await handleSync(req);
     else if (action === 'save') result = await handleSave(req, body);
     else if (action === 'profile') result = await handleProfile(req, body);
