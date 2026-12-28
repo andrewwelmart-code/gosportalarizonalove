@@ -9,6 +9,8 @@ const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
+const SERVER_CONFIG_KEY = 'serverConfig';
+const R_ARROW_CONFIG_FIELDS = ['rArrowToken', 'rArrowServerId'];
 const ROLES = [
   'Куратор ГОС', 'ГС ГОС', 'ЗГС ГОС', 'След. ГОС',
   'ГС ЦА', 'ЗГС ЦА', 'ПС ЦА', 'След. ЦА',
@@ -87,6 +89,39 @@ function getSessionSecret() {
 
 function sessionSignature(payload) {
   return crypto.createHmac('sha256', getSessionSecret()).update(payload, 'utf8').digest();
+}
+
+// Серверная конфигурация (хранится в Firebase node "serverConfig", никогда не отдаётся клиенту в sync)
+// Хранит: rArrowToken, rArrowServerId и другие секретные настройки портала
+function getServerConfig(data) {
+  if (!data || typeof data !== 'object') return {};
+  return data[SERVER_CONFIG_KEY] || {};
+}
+
+function saveServerConfigToFirebase(newConfig) {
+  const allowed = {};
+  for (const key of R_ARROW_CONFIG_FIELDS) {
+    if (newConfig[key] !== undefined && newConfig[key] !== null) {
+      allowed[key] = String(newConfig[key]);
+    }
+  }
+  if (Object.keys(allowed).length === 0) return false;
+  try {
+    writePortalKey(SERVER_CONFIG_KEY, allowed);
+    return true;
+  } catch (e) {
+    console.error('[Portal API] Failed to save server config:', e);
+    return false;
+  }
+}
+
+function fetchServerConfigFromFirebase() {
+  try {
+    const data = readPortalData();
+    return getServerConfig(data);
+  } catch {
+    return {};
+  }
 }
 
 function issueToken(claims) {
@@ -988,38 +1023,35 @@ async function handlePublicRequest(req, body, type) {
 }
 
 async function handleRArrowLookup(req, body) {
-  // R-arrow lookup without auth requirement, with rate limiting
+  // R-arrow lookup - publicly accessible with rate limiting (15 requests/10min per IP)
   const forwarded = req.headers && (req.headers['x-forwarded-for'] || req.headers['X-Forwarded-For']);
   const ip = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : 'unknown';
   const rateKey = 'rarrow:' + ip;
   const rateRecord = rateLimits.get(rateKey);
   const now = Date.now();
   if (!rateRecord || rateRecord.resetAt <= now) {
-    rateLimits.set(rateKey, { count: 1, resetAt: now + 60 * 1000 }); // 1 min window
+    rateLimits.set(rateKey, { count: 1, resetAt: now + 10 * 60 * 1000 }); // 10 min window
   } else {
     rateRecord.count++;
-    if (rateRecord.count > 30) {
-      throw fail(429, 'Превышено максимальное число запросов к r-arrow (30 за 1 мин).');
+    if (rateRecord.count > 15) {
+      throw fail(429, 'Превышено максимальное число запросов к r-arrow (15 за 10 мин).');
     }
   }
 
-  // Determine token: from env var or fallback to Firebase-stored token
+  // Determine token: from env var → serverConfig (Firebase) → fallback to empty
   let token = String(process.env.R_ARROW_TOKEN || '').trim();
   if (!token) {
-    // Try to get from Firebase service account / cached token
     try {
-      const firebaseAccount = String(process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
-      if (firebaseAccount) {
-        // Simple fallback: use a default token if configured, or skip
-        // In production, would fetch from Firebase to get R_ARROW_TOKEN
-        token = ''; // Will use default below
-      }
-    } catch {}
+      const serverConfig = fetchServerConfigFromFirebase();
+      token = serverConfig.rArrowToken || '';
+    } catch {
+      token = '';
+    }
   }
-  if (!token) token = '';
 
-// Determine server_id
-  const serverId = String(process.env.R_ARROW_SERVER_ID || '30');
+  // Determine server_id: env var → serverConfig → default '30'
+  const serverId = String(process.env.R_ARROW_SERVER_ID ||
+    (fetchServerConfigFromFirebase().rArrowServerId || '30'));
 
 // Prepare API endpoints
   const baseUrl = 'https://r-arrow.ru/api/v1';
@@ -1117,13 +1149,27 @@ async function handleRArrowLookup(req, body) {
   };
 }
 
+async function handleSaveServerConfig(req, body) {
+  // Только для полноценных ролей (Founder, Куратор ГОС и выше)
+  const claims = authenticateRequest(req);
+  if (!claims || !FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
+  const config = {};
+  if (body.rArrowToken !== undefined) config.rArrowToken = String(body.rArrowToken).trim();
+  if (body.rArrowServerId !== undefined) config.rArrowServerId = String(body.rArrowServerId).trim();
+  if (Object.keys(config).length === 0) throw fail(400, 'No config fields provided.');
+  const saved = saveServerConfigToFirebase(config);
+  if (!saved) throw fail(500, 'Failed to save server config to Firebase.');
+  return { ok: true, config: fetchServerConfigFromFirebase() };
+}
+
 module.exports = async function handler(req, res) {
   if (req.method === 'OPTIONS') {
     res.setHeader('Allow', 'POST, OPTIONS');
     return send(res, 204, {});
   }
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST, OPTIONS');
+  // Allow GET for rArrowLookup (public endpoint for registration screen)
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    res.setHeader('Allow', 'POST, GET, OPTIONS');
     return send(res, 405, { error: 'Method not allowed.' });
   }
 
