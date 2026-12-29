@@ -834,7 +834,7 @@ async function handleSync(req) {
 
 async function handleSave(req, body) {
   const key = typeof body.key === 'string' ? body.key : '';
-  const value = typeof body.value === 'string' ? body.value : '';
+  let value = typeof body.value === 'string' ? body.value : '';
   if (!CLOUD_KEYS.has(key)) throw fail(400, 'Unknown portal section.');
   const claims = authenticateRequest(req);
   const data = await readPortalData();
