@@ -965,19 +965,26 @@ async function handleGenerateResetCode(req, body) {
   const { claims } = await authorize(req, data);
   if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
 
+  // Обработка пустого ника
+  const nick = normalizeNick(body.nick);
+  if (!nick) throw fail(400, 'Nickname is required.');
+
+  // Нормализация типа запроса — ищем независимо от точного совпадения типа
+  const normalizedType = (itemType) => itemType && String(itemType).trim().toLowerCase().includes('password_reset');
+
   // Ищем заявку по requestId (с приведением типа), по нику или по discord
   let request = asArray(data.helpRequests).find(item =>
-    item && String(item.id) === String(body.requestId) && item.type === 'password_reset');
+    item && String(item.id) === String(body.requestId) && normalizedType(item.type));
   // Если не нашли по id — пробуем по нику (case-insensitive)
   if (!request) {
     request = asArray(data.helpRequests).find(item =>
-      item && item.type === 'password_reset' &&
-      (item.nick && item.nick.trim().toLowerCase() === String(body.nick || '').trim().toLowerCase() ||
+      item && item.type !== null && normalizedType(item.type) &&
+      (item.nick && item.nick.trim().toLowerCase() === nick.toLowerCase() ||
        item.discord && item.discord.trim().toLowerCase() === String(body.discord || '').trim().toLowerCase()));
   }
   // Если все же не нашли — пробуем найти первую заявку типа password_reset у этого админа
   if (!request) {
-    request = asArray(data.helpRequests).find(item => item && item.type === 'password_reset');
+    request = asArray(data.helpRequests).find(item => item && normalizedType(item.type));
   }
   // Если заявка статусе 'answered' — всё равно разрешаем генерацию нового кода
   if (!request) throw fail(404, 'Password reset request was not found.');
