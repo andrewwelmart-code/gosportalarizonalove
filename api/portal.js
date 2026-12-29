@@ -1058,8 +1058,8 @@ async function handleRArrowLookup(req, body) {
   const query = new URLSearchParams({ server_id: serverId });
 
   // Make parallel requests to r-arrow API
-  const judgesUrl = baseUrl + '/judges?' + query.toString() + '&search=' + encodeURIComponent(String(req.body?.nick || req.query?.nick || '').trim());
-  const leadersUrl = baseUrl + '/leaders/social?' + query.toString() + '&search=' + encodeURIComponent(String(req.body?.nick || req.query?.nick || '').trim());
+  const judgesUrl = baseUrl + '/judges?' + query.toString() + '&search=' + encodeURIComponent(String(body?.nick || req.query?.nick || '').trim());
+  const leadersUrl = baseUrl + '/leaders/social?' + query.toString() + '&search=' + encodeURIComponent(String(body?.nick || req.query?.nick || '').trim());
 
   let judgesData, leadersData;
   try {
@@ -1163,24 +1163,31 @@ async function handleSaveServerConfig(req, body) {
 }
 
 module.exports = async function handler(req, res) {
-  if (req.method === 'OPTIONS') {
-    res.setHeader('Allow', 'POST, OPTIONS');
-    return send(res, 204, {});
-  }
-  // Allow GET for rArrowLookup (public endpoint for registration screen)
-  if (req.method !== 'POST' && req.method !== 'GET') {
-    res.setHeader('Allow', 'POST, GET, OPTIONS');
-    return send(res, 405, { error: 'Method not allowed.' });
-  }
-
-  let action;
+  // Wrap entire handler in try/catch with proper error reporting
   try {
-    action = new URL(req.url || '/', 'https://localhost').searchParams.get('action');
-    const body = requestBody(req);
-    getSessionSecret();
-    getFirebaseBaseUrl();
-    getFirebaseServiceAccount();
-    let result;
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Allow', 'POST, OPTIONS');
+      return send(res, 204, {});
+    }
+    // Allow GET for rArrowLookup (public endpoint for registration screen)
+    if (req.method !== 'POST' && req.method !== 'GET') {
+      res.setHeader('Allow', 'POST, GET, OPTIONS');
+      return send(res, 405, { error: 'Method not allowed.' });
+    }
+
+    // For GET requests, extract params from URL directly; for POST, parse body
+    let action, body, nick;
+    if (req.method === 'GET') {
+      const url = new URL(req.url || '/', 'https://localhost');
+      action = url.searchParams.get('action');
+      nick = url.searchParams.get('nick') || '';
+      body = {};
+    } else {
+      action = new URL(req.url || '/', 'https://localhost').searchParams.get('action');
+      body = requestBody(req);
+      nick = body?.nick || '';
+    }
+
     if (action === 'login') {
       const login = await handleLogin(req, body);
       if (typeof login.token !== 'string' || !isPlainObject(login.user) ||
@@ -1210,8 +1217,8 @@ module.exports = async function handler(req, res) {
     return send(res, 200, result);
   } catch (error) {
     const status = Number.isInteger(error && error.status) ? error.status : 500;
-    if (status === 500) console.error('[Portal API] Request failed:', error && error.message);
-    const payload = { error: status === 500 ? 'Portal service failed.' : error.message };
+    console.error('[Portal API] Request error:', error && error.message);
+    const payload = { ok: false, error: status === 500 ? 'Portal service failed.' : (error.message || 'Unknown error') };
     if (typeof error.code === 'string') payload.code = error.code;
     return send(res, status, payload);
   }
