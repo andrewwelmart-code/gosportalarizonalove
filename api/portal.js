@@ -356,7 +356,7 @@ function sanitize(value) {
   if (!isPlainObject(value)) return value;
   const result = {};
   for (const [key, item] of Object.entries(value)) {
-    if (SECRET_FIELDS.has(key.toLowerCase())) continue;
+    if (SECRET_FIELDS.has(String(key || '').trim().toLowerCase())) continue;
     result[key] = sanitize(item);
   }
   return result;
@@ -379,7 +379,7 @@ function normalizeNick(value) {
 }
 
 function findAccount(data, nick) {
-  const normalized = nick.toLowerCase();
+  const normalized = String(nick || '').trim().toLowerCase();
   return asArray(data.accessRequests)
     .filter(item => item && typeof item.nick === 'string' &&
       item.nick.trim().toLowerCase() === normalized)
@@ -387,7 +387,7 @@ function findAccount(data, nick) {
 }
 
 function isRevoked(data, nick) {
-  const normalized = nick.trim().toLowerCase();
+  const normalized = String(nick || '').trim().toLowerCase();
   return asArray(data.revokedUsers).some(item => {
     const value = typeof item === 'string' ? item : item && item.nick;
     return typeof value === 'string' && value.trim().toLowerCase() === normalized;
@@ -694,7 +694,7 @@ function validateResetCodes(value) {
 
 function mergeResetCodes(value, current) {
   const submitted = validateResetCodes(value);
-  const nickSet = new Set(submitted.map(item => item.nick.toLowerCase()));
+  const nickSet = new Set(submitted.map(item => item.nick && item.nick.toLowerCase() || ''));
   const now = Date.now();
   return validateResetCodes([
     ...asArray(current).filter(item =>
