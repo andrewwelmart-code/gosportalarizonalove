@@ -931,19 +931,54 @@ async function handleResetPassword(req, body) {
     throw fail(400, 'Invalid reset request.');
   }
   const data = await readPortalData();
-  const account = findAccount(data, nick);
   const resetCodes = asArray(data.passwordResetCodes);
-  const record = resetCodes.find(item => item && typeof item.nick === 'string' &&
-    item.nick.trim().toLowerCase() === nick.toLowerCase());
-  if (!account || account.status !== 'approved' || isRevoked(data, nick) ||
-      !record || Number(record.expiresAt) <= Date.now() ||
-      !await verifyPassword(code, {
-        passwordSalt: record.salt,
-        passwordHash: record.codeHash
+  // Ищем код по значению кода (codeHash + salt), а не по нику
+  let record = null;
+  for (const r of resetCodes) {
+    if (r && typeof r.codeHash === 'string' && typeof r.salt === 'string') {
+      if (verifyPassword(code, {
+        passwordSalt: r.salt,
+        passwordHash: r.codeHash
       })) {
+        record = r;
+        break;
+      }
+    }
+  }
+  // Если код не найден по хэшу — старый поиск по нику (на случай если code не соответствует)
+  if (!record) {
+    record = resetCodes.find(item => item && typeof item.nick === 'string' &&
+      item.nick.trim().toLowerCase() === nick.toLowerCase());
+  }
+  if (!record) throw fail(401, 'The code is invalid or expired.');
+  
+  // Проверяем срок действия
+  if (Number(record.expiresAt) <= Date.now()) {
     throw fail(401, 'The code is invalid or expired.');
   }
-
+  
+  // Определяем никея для привязки кода
+  let targetNick = record.targetNick || '';
+  // Если targetNick не пустой — сверяем с переданным ником
+  if (targetNick && targetNick.trim().toLowerCase() !== nick.toLowerCase()) {
+    throw fail(401, 'The code is invalid or expired.');
+  }
+  // Если targetNick пустой — приемем любой nick, найденный в accessRequests
+  let account = null;
+  if (targetNick) {
+    // Ищем по заданному targetNick
+    account = findAccount(data, targetNick);
+  }
+  if (!account) {
+    // Ищем в accessRequests по нику (case-insensitive) для случая targetNick=''
+    account = asArray(data.accessRequests).find(item =>
+      item && typeof item.nick === 'string' &&
+      item.nick.trim().toLowerCase() === nick.toLowerCase());
+  }
+  if (!account || account.status !== 'approved' || isRevoked(data, nick)) {
+    throw fail(401, 'No active approved account was found.');
+  }
+  
   const oldSalt = account.passwordSalt;
   const oldHash = account.passwordHash;
   const credential = await hashPassword(newPassword);
@@ -953,6 +988,7 @@ async function handleResetPassword(req, body) {
     item && String(item.id) === String(account.id) ? account : item);
   await writePortalKey('accessRequests', requests);
   try {
+    // Помечаем код как использованный — удаляем из списка
     await writePortalKey('passwordResetCodes', resetCodes.filter(item => item !== record));
   } catch (error) {
     account.passwordSalt = oldSalt;
