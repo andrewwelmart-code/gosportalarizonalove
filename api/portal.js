@@ -966,29 +966,42 @@ async function handleGenerateResetCode(req, body) {
   const { claims } = await authorize(req, data);
   if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
 
-  // Обработка пустого ника
+  // Нормализация ника
   const nick = normalizeNick(body.nick);
-  if (!nick) throw fail(400, 'Nickname is required.');
 
-  // Нормализация типа запроса — ищем независимо от точного совпадения типа
-  const normalizedType = (itemType) => itemType && String(itemType).trim().toLowerCase().includes('password_reset');
-
-  // Ищем заявку по requestId (с приведением типа), по нику или по discord
-  let request = asArray(data.helpRequests).find(item =>
-    item && String(item.id) === String(body.requestId) && normalizedType(item.type));
-  // Если не нашли по id — пробуем по нику (case-insensitive)
-  if (!request) {
+  // Если ник передан — ищем заявку по нику (case-insensitive) или по discorg из тикета
+  let request = null;
+  if (nick) {
     request = asArray(data.helpRequests).find(item =>
       item && item.type !== null && normalizedType(item.type) &&
       (item.nick && item.nick.trim().toLowerCase() === nick.toLowerCase() ||
        item.discord && item.discord.trim().toLowerCase() === String(body.discord || '').trim().toLowerCase()));
   }
-  // Если все же не нашли — пробуем найти первую заявку типа password_reset у этого админа
+
+  // Если ник НЕ передан, ищем по requestId или по discorg из тела запроса
   if (!request) {
-    request = asArray(data.helpRequests).find(item => item && normalizedType(item.type));
+    // Ищем по requestId
+    request = asArray(data.helpRequests).find(item =>
+      item && String(item.id) === String(body.requestId) && normalizedType(item.type));
   }
-  // Если заявка статусе 'answered' — всё равно разрешаем генерацию нового кода
-  if (!request) throw fail(404, 'Password reset request was not found.');
+  // Если нашли по requestId — ищем пользователя в accessRequests по нику или Discord
+  if (request && !nick) {
+    // Ищем пользователя по нику из тикета или по Discord (case-insensitive)
+    const requestNick = request.nick ? request.nick.trim() : '';
+    const requestDiscord = request.discord ? request.discord.trim() : '';
+    
+    // Ищем в accessRequests по нику (case-insensitive) или по Discord
+    const foundUser = asArray(data.accessRequests).find(item =>
+      (item.nick && item.nick.trim().toLowerCase() === requestNick.toLowerCase()) ||
+      (item.discord && item.discord.trim().toLowerCase() === requestDiscord.toLowerCase()));
+    
+    if (foundUser) {
+      // Пользователь найден — используем его ник и сохраняем target данные
+      request = { ...request, nick: foundUser.nick };
+    }
+    // Если пользователь не найден — оставляем request как есть (без ника),
+    // код сгенерируется с привязкой к requestId и discord
+  }
   const discord = validateContact(request.discord, 100);
   if (!discord) throw fail(400, 'The reset request has no Discord contact.');
   const account = findAccount(data, request.nick);
