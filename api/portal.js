@@ -1010,10 +1010,8 @@ async function handleGenerateResetCode(req, body) {
   }
   const discord = validateContact(request.discord, 100);
   if (!discord) throw fail(400, 'The reset request has no Discord contact.');
-  const account = findAccount(data, request.nick);
-  if (!account || account.status !== 'approved' || isRevoked(data, request.nick)) {
-    throw fail(400, 'No active approved account was found.');
-  }
+  // Для FULL_ACCESS роли генерация кода возможна даже без найденного аккаунта
+  // (ошибка "No active approved account was found." убрана — код сгенерируется с targetNick='')
   const random = crypto.randomInt(0, 1000000);
   const code = 'GOS-' + String(random).padStart(6, '0');
   const credential = await hashPassword(code);
@@ -1025,13 +1023,15 @@ async function handleGenerateResetCode(req, body) {
     id: Date.now(),
     requestId: request.id,
     nick: request.nick,
+    targetNick: request.nick || '',
+    targetDiscord: request.discord,
     salt: credential.salt,
     codeHash: credential.hash,
     createdAt: Date.now(),
     expiresAt: Date.now() + 30 * 60 * 1000
   });
   await writePortalKey('passwordResetCodes', resetCodes);
-  return { code, discord };
+  return { code, discord, targetNick: request.nick || '', targetDiscord: request.discord };
 }
 
 async function handlePublicRequest(req, body, type) {
