@@ -856,8 +856,8 @@ async function handleSave(req, body) {
   } else if (key === 'nextIds' && !isPlainObject(value)) {
     throw fail(400, 'Invalid id counters.');
   } else {
-    // Обычные секции: проверяем full access
-    if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required to save this section.');
+    // Обычные секции: проверяем full access (или founder)
+    if (claims.type !== 'founder' && !FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required to save this section.');
   }
   await writePortalKey(key, value);
   return { ok: true };
@@ -1236,8 +1236,8 @@ module.exports = async function handler(req, res) {
     return send(res, 200, result);
   } catch (error) {
     const status = Number.isInteger(error && error.status) ? error.status : 500;
-    console.error('[Portal API] Request error:', error && error.message);
-    const payload = { ok: false, error: status === 500 ? 'Portal service failed.' : (error.message || 'Unknown error') };
+    console.error('[portal] Request error:', error);
+    const payload = { ok: false, error: status === 500 ? error.message || 'Portal service failed.' : (error.message || 'Unknown error') };
     if (typeof error.code === 'string') payload.code = error.code;
     return send(res, status, payload);
   }
