@@ -953,8 +953,11 @@ async function handleSave(req, body) {
       if (parsed !== null && typeof parsed === 'object') value = parsed;
     } catch {}
   }
-  const claims = authenticateRequest(req);
   const data = await readPortalData();
+  const { claims, account } = await authorize(req, data);
+  if (claims.type === 'pending' || (claims.type !== 'founder' && account.status !== 'approved')) {
+    throw fail(403, 'Approved account is required.');
+  }
   // Жесткая серверная проверка RBAC: не доверяем client-sent данным
   if (key === 'accessRequests') {
     // Проверяем, что пользователь имеет право изменять accessRequests
@@ -1126,7 +1129,10 @@ async function handleResetPassword(req, body) {
 
 async function handleGenerateResetCode(req, body) {
   const data = await readPortalData();
-  const { claims } = await authorize(req, data);
+  const { claims, account } = await authorize(req, data);
+  if (claims.type === 'pending' || (claims.type !== 'founder' && account.status !== 'approved')) {
+    throw fail(403, 'Approved account is required.');
+  }
   if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
 
   // Функция нормализации типа запроса
