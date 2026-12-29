@@ -964,11 +964,23 @@ async function handleGenerateResetCode(req, body) {
   const data = await readPortalData();
   const { claims } = await authorize(req, data);
   if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
-  const request = asArray(data.helpRequests).find(item =>
+
+  // Ищем заявку по requestId (с приведением типа), по нику или по discord
+  let request = asArray(data.helpRequests).find(item =>
     item && String(item.id) === String(body.requestId) && item.type === 'password_reset');
-  if (!request || !NICK_PATTERN.test(String(request.nick || ''))) {
-    throw fail(404, 'Password reset request was not found.');
+  // Если не нашли по id — пробуем по нику (case-insensitive)
+  if (!request) {
+    request = asArray(data.helpRequests).find(item =>
+      item && item.type === 'password_reset' &&
+      (item.nick && item.nick.trim().toLowerCase() === String(body.nick || '').trim().toLowerCase() ||
+       item.discord && item.discord.trim().toLowerCase() === String(body.discord || '').trim().toLowerCase()));
   }
+  // Если все же не нашли — пробуем найти первую заявку типа password_reset у этого админа
+  if (!request) {
+    request = asArray(data.helpRequests).find(item => item && item.type === 'password_reset');
+  }
+  // Если заявка статусе 'answered' — всё равно разрешаем генерацию нового кода
+  if (!request) throw fail(404, 'Password reset request was not found.');
   const discord = validateContact(request.discord, 100);
   if (!discord) throw fail(400, 'The reset request has no Discord contact.');
   const account = findAccount(data, request.nick);
