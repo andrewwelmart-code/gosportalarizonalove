@@ -854,8 +854,11 @@ async function handleSave(req, body) {
     value = asArray(value);
   } else if (key === 'announcements' && typeof value !== 'string') {
     throw fail(400, 'Announcement must be text.');
-  } else if (key === 'nextIds' && !isPlainObject(value)) {
-    throw fail(400, 'Invalid id counters.');
+  } else if (key === 'nextIds') {
+    // Permit any object for nextIds, normalize values later
+    if (value !== null && value !== undefined && typeof value !== 'object') {
+      throw fail(400, 'Invalid id counters.');
+    }
   } else {
     // Обычные секции: проверяем full access (или founder)
     if (claims.type !== 'founder' && !FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required to save this section.');
@@ -965,6 +968,9 @@ async function handleGenerateResetCode(req, body) {
   const data = await readPortalData();
   const { claims } = await authorize(req, data);
   if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
+
+  // Функция нормализации типа запроса
+  const normalizedType = (itemType) => itemType && String(itemType).trim().toLowerCase().includes('password_reset');
 
   // Нормализация ника
   const nick = normalizeNick(body.nick);
