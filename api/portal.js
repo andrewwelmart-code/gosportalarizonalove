@@ -855,9 +855,9 @@ async function handleSave(req, body) {
   } else if (key === 'announcements' && typeof value !== 'string') {
     throw fail(400, 'Announcement must be text.');
   } else if (key === 'nextIds') {
-    // Permit any object for nextIds, normalize values later
+    // Safely coerce idCounters to object, ignore invalid values
     if (value !== null && value !== undefined && typeof value !== 'object') {
-      throw fail(400, 'Invalid id counters.');
+      value = {};
     }
   } else {
     // Обычные секции: проверяем full access (или founder)
