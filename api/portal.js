@@ -22,6 +22,11 @@ const FULL_ACCESS_ROLES = new Set([
   'Куратор ГОС', 'ГС ГОС', 'ЗГС ГОС', 'След. ГОС',
   'ГС ЦА', 'ЗГС ЦА', 'ПС ЦА', 'След. ЦА'
 ]);
+const INSP_ROLES = new Set([
+  'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp',
+  'Сотрудник отдела Insp'
+]);
+const ROLE_ROSTER_SECTIONS = ['judges', 'insp', 'admins'];
 const ARRAY_KEYS = new Set([
   'accessRequests', 'helpRequests', 'passwordResetCodes', 'lawsuits', 'checks',
   'checkReports', 'orgQuestions', 'orgQuestionCategories', 'lawsuitCategories',
@@ -40,7 +45,6 @@ const SECRET_FIELDS = new Set([
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FIREBASE_DATABASE_SCOPE =
   'https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/firebase.database';
-const PBKDF2 = require('node:util').promisify(crypto.pbkdf2);
 const rateLimits = new Map();
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 let cachedFirebaseToken = null;
@@ -48,7 +52,7 @@ let firebaseTokenRequest = null;
 
 function send(res, status, payload) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -394,120 +398,116 @@ function isRevoked(data, nick) {
   });
 }
 
+function getPasswordRecord(record) {
+  if (!record || typeof record !== 'object') return null;
+  const rawSalt = record.passwordSalt ?? record.password_salt ?? '';
+  const rawHash = record.passwordHash ?? record.password_hash ?? '';
+  let salt = typeof rawSalt === 'string' ? rawSalt.trim() : '';
+  let hash = typeof rawHash === 'string' ? rawHash.trim() : '';
+  hash = hash.replace(/^sha256[:$]/i, '');
+  return { salt, hash };
+}
+
 function isValidPasswordRecord(record) {
-  if (!record) return false;
-  // Поддержка обоих форматов: scrypt (32-byte salt, 64-byte hash) и pbkdf2 (16-byte salt, 64-byte hash)
-  const saltOk = /^[0-9a-f]{32}$/i.test(record.passwordSalt || '');
-  const hashOk = /^[0-9a-f]{64}$/i.test(record.passwordHash || '');
-  return saltOk && hashOk;
+  const credential = getPasswordRecord(record);
+  if (!credential) return false;
+  const { salt, hash } = credential;
+  if (!/^[0-9a-f]+$/i.test(hash)) return false;
+  if (hash.length !== 64 && hash.length !== 128) return false;
+  // Старый неподсоленный sha256-хэш (32 байта).
+  if (!salt) return hash.length === 64;
+  if (!/^[0-9a-f]+$/i.test(salt)) return false;
+  // pbkdf2: 16-байтная соль (32 hex); scrypt: 32-байтная соль (64 hex).
+  return salt.length === 32 || salt.length === 64;
+}
+
+function timingSafeBuffersEqual(expected, actual) {
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+function timingSafeStringEqual(left, right) {
+  const expected = Buffer.from(String(left ?? ''), 'utf8');
+  const actual = Buffer.from(String(right ?? ''), 'utf8');
+  return timingSafeBuffersEqual(expected, actual);
 }
 
 async function hashPassword(password) {
-  // Генерируем случайную 32-байтную соль
+  // Генерируем случайную 32-байтную соль (64 hex-символа).
   const salt = crypto.randomBytes(32).toString('hex');
-  // Используем scrypt: N=16384, r=8, p=1, длина ключа 64
-  const derivedKey = crypto.scryptSync(password, salt, SCRYPT_KEYLEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  // scrypt: N=16384, r=8, p=1, длина ключа 64 байта.
+  const derivedKey = crypto.scryptSync(String(password), salt, SCRYPT_KEYLEN, {
+    N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P
+  });
   return { salt, hash: derivedKey.toString('hex') };
 }
 
-// Миграция старого pbkdf2-хеша на scrypt при первом входе
-async function migratePasswordRecord(oldRecord) {
-  // Если соль уже имеет формат scrypt (32 hex-символа) и хеш 64 символа, считаем уже актуальным
-  if (/^[0-9a-f]{32}$/i.test(oldRecord.passwordSalt || '') &&
-      /^[0-9a-f]{64}$/i.test(oldRecord.passwordHash || '')) {
-    // Проверяем, не записан ли старый pbkdf2-формат (salt=16 hex)
-    if (/^[0-9a-f]{16}$/i.test(oldRecord.passwordSalt || '')) {
-      // Старый формат — мигрируем
-      try {
-        const newHash = await hashPassword(oldRecord.passwordHash ? 'migrateme' : '');
-        // Не возвращаем новый хеш тут, оставляем старый до следующего входа,
-        // но помечаем запись как требующую миграции через флаг в nextIds или специальном поле.
-        // Для простоты просто возвращаем oldRecord, клиент-side решит при входе.
-        return oldRecord;
-      } catch (e) {
-        console.error('[Portal API] Password migration failed:', e);
-      }
-    }
-    return oldRecord; // Уже в формате scrypt
-  }
-  // Если salt короче 32-х символов — вероятно старый pbkdf2-формат (16 hex-символов)
-  if (/^[0-9a-f]{16}$/i.test(oldRecord.passwordSalt || '')) {
-    // Пытаемся верифицировать старым методом PBKDF2
-    try {
-      const expectedHash = Buffer.from(oldRecord.passwordHash, 'hex');
-      const testHash = crypto.pbkdf2Sync(
-        // Испольствуем nick как password, так как в старом формате пароль не хранится отдельно
-        // Но у нас есть доступ к паролю только через handleLogin, поэтому миграция будет
-        // происходить при успешном входе с проверкой against the provided password.
-        // Здесь просто помечаем запись.
-        oldRecord.passwordSalt, // salt (16 hex)
-        PASSWORD_HASH_ITERATIONS,
-        64,
-        'sha256'
-      );
-      // Если длина совпадает, старый формат валиден
-      if (testHash && testHash.length === 64) {
-        // Возвращаем старый как есть, миграция будет в handleLogin
-        return oldRecord;
-      }
-    } catch (e) {
-      console.error('[Portal API] PBKDF2 migration check failed:', e);
-    }
-  }
-  // Иначе возвращаем как есть — сервер сама решит при следующем входе
-  return oldRecord;
-}
-
 async function verifyPassword(password, record) {
-  if (!isValidPasswordRecord(record)) return false;
+  const credential = getPasswordRecord(record);
+  if (!credential) return false;
+  const { salt, hash } = credential;
+  if (!/^[0-9a-f]+$/i.test(hash) || (hash.length !== 64 && hash.length !== 128)) return false;
 
-  // Нормализация записи: миграция старого формата если нужно
-  const normalized = await migratePasswordRecord(record);
+  const value = Buffer.from(String(password ?? ''), 'utf8');
+  const expected = Buffer.from(hash, 'hex');
 
-  const salt = normalized.passwordSalt;
-  const hashHash = normalized.passwordHash;
+  // Старый неподсоленный sha256.
+  if (!salt) {
+    if (expected.length !== 32) return false;
+    const actual = crypto.createHash('sha256').update(value).digest();
+    return timingSafeBuffersEqual(expected, actual);
+  }
 
-  // Если соль 16-hex-символов (старый pbkdf2), пробуем PBKDF2
-  if (/^[0-9a-f]{16}$/i.test(salt)) {
+  if (!/^[0-9a-f]+$/i.test(salt) || (salt.length !== 32 && salt.length !== 64)) return false;
+
+  // Новый scrypt (hashPassword использует hex-строку соли как UTF-8).
+  if (salt.length === 64 || expected.length === SCRYPT_KEYLEN) {
     try {
-      const testHash = crypto.pbkdf2Sync(
-        Buffer.from(password, 'utf8'),
+      const actual = crypto.scryptSync(value, salt, expected.length, {
+        N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P
+      });
+      if (timingSafeBuffersEqual(expected, actual)) return true;
+    } catch {}
+    // Совместимость с вариантом scrypt, где соль заранее декодирована из hex.
+    try {
+      const actual = crypto.scryptSync(value, Buffer.from(salt, 'hex'), expected.length, {
+        N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P
+      });
+      if (timingSafeBuffersEqual(expected, actual)) return true;
+    } catch {}
+  }
+
+  // Старый pbkdf2-hmac-sha256: соль 16 байт, ключ 32 байта, 150000 итераций.
+  if (salt.length === 32 && expected.length === 32) {
+    try {
+      const actual = crypto.pbkdf2Sync(
+        value,
         Buffer.from(salt, 'hex'),
         PASSWORD_HASH_ITERATIONS,
         32,
         'sha256'
       );
-      const expected = Buffer.from(hashHash, 'hex');
-      if (expected.length === testHash.length && crypto.timingSafeEqual(expected, testHash)) {
-        // Мигрируем на scrypt при успехе
-        const newHash = await hashPassword(password);
-        // Обновляем запись в Firebase — сделаем в handleLogin после успешной верификации
-        // или тут через writePortalKey, но проще оставить на следующей итерации.
-        // Помечаем, что миграция нужна — через флаг в nextIds не делаем,
-        // а просто вернем true, а миграцию осуществит handleLogin/setSessionToken.
-        return true;
-      }
-    } catch (e) {
-      console.error('[Portal API] PBKDF2 verify failed:', e);
-    }
-    return false;
+      if (timingSafeBuffersEqual(expected, actual)) return true;
+    } catch {}
   }
 
-  // scrypt-формат: 32-byte salt
-  try {
-    const expected = Buffer.from(hashHash, 'hex');
-    const actual = crypto.scryptSync(
-      Buffer.from(password, 'utf8'),
-      Buffer.from(salt, 'hex'),
-      SCRYPT_KEYLEN,
-      { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P }
-    );
-    if (expected.length === actual.length && crypto.timingSafeEqual(expected, actual)) {
-      return true;
+  // Старый sha256 с солью (на случай, если запись сохранилась в одном из таких вариантов).
+  if (expected.length === 32) {
+    const saltText = Buffer.from(salt, 'utf8');
+    const saltBytes = Buffer.from(salt, 'hex');
+    const candidates = [
+      Buffer.concat([value, saltText]),
+      Buffer.concat([saltText, value]),
+      Buffer.concat([value, saltBytes]),
+      Buffer.concat([saltBytes, value])
+    ];
+    for (const candidate of candidates) {
+      const actual = crypto.createHash('sha256').update(candidate).digest();
+      if (timingSafeBuffersEqual(expected, actual)) return true;
     }
-  } catch (e) {
-    console.error('[Portal API] scrypt verify failed:', e);
+    const plain = crypto.createHash('sha256').update(value).digest();
+    if (timingSafeBuffersEqual(expected, plain)) return true;
   }
+
   return false;
 }
 
@@ -579,18 +579,26 @@ function rateLimit(req, key, maximum, windowMs) {
   if (record.count > maximum) throw fail(429, 'Too many requests. Try again later.');
 }
 
-function tokenUser(nick, role, founder = false) {
+function tokenUser(nick, role, founder = false, profile = {}) {
   const session = {
     type: founder ? 'founder' : 'user',
     nick,
     role,
-    ...(founder ? { founder: true, full: true } : {})
+    ...(founder ? { founder: true, isFounder: true, full: true } : {})
   };
   const token = issueToken(session);
-  const payload = JSON.parse(base64UrlDecode(token.split('.')[0]).toString('utf8'));
   return {
     token,
-    user: { nick, role, exp: payload.exp, ...(founder ? { founder: true, full: true } : {}) }
+    user: founder
+      ? { nick, role, isFounder: true, status: 'approved' }
+      : {
+        id: profile.id,
+        nick,
+        role,
+        status: 'approved',
+        vk: profile.vk || '',
+        discord: profile.discord || ''
+      }
   };
 }
 
@@ -645,16 +653,11 @@ function validateAccessRequests(value, current) {
         String(item.id) === String(request.id)) ||
       existing.find(item => item && typeof item.nick === 'string' &&
         item.nick.trim().toLowerCase() === nick.toLowerCase()) || null;
-    const incomingValid = /^[0-9a-f]{32}$/i.test(request.passwordSalt || '') &&
-      /^[0-9a-f]{64}$/i.test(request.passwordHash || '');
-    const oldValid = old && /^[0-9a-f]{32}$/i.test(old.passwordSalt || '') &&
-      /^[0-9a-f]{64}$/i.test(old.passwordHash || '');
-    const passwordSalt = incomingValid
-      ? request.passwordSalt
-      : oldValid ? old.passwordSalt : '';
-    const passwordHash = incomingValid
-      ? request.passwordHash
-      : oldValid ? old.passwordHash : '';
+    const incomingValid = isValidPasswordRecord(request);
+    const oldValid = old && isValidPasswordRecord(old);
+    const credential = incomingValid
+      ? getPasswordRecord(request)
+      : oldValid ? getPasswordRecord(old) : null;
     const id = request.id === undefined || request.id === null ? Date.now() : request.id;
     if (used.has(String(id))) throw fail(400, 'Duplicate access request id.');
     used.add(String(id));
@@ -670,9 +673,14 @@ function validateAccessRequests(value, current) {
     };
     delete normalized.passwordSalt;
     delete normalized.passwordHash;
-    if (passwordSalt && passwordHash) {
-      normalized.passwordSalt = passwordSalt;
-      normalized.passwordHash = passwordHash;
+    delete normalized.password_salt;
+    delete normalized.password_hash;
+    if (credential && credential.salt && credential.hash) {
+      normalized.passwordSalt = credential.salt;
+      normalized.passwordHash = credential.hash;
+    } else if (credential && credential.hash) {
+      // Неподсоленный старый sha256.
+      normalized.passwordHash = credential.hash;
     }
     return normalized;
   });
@@ -683,8 +691,7 @@ function validateResetCodes(value) {
   if (codes.length > 500) throw fail(400, 'Too many password reset records.');
   return codes.map(record => {
     if (!record || !NICK_PATTERN.test(normalizeNick(record.nick)) ||
-        !/^[0-9a-f]{32}$/i.test(record.salt || '') ||
-        !/^[0-9a-f]{64}$/i.test(record.codeHash || '') ||
+        !isValidPasswordRecord({ passwordSalt: record.salt, passwordHash: record.codeHash }) ||
         !Number.isFinite(Number(record.expiresAt))) {
       throw fail(400, 'Invalid password reset record.');
     }
@@ -709,55 +716,130 @@ function allowPrivilegedWrite(key, claims) {
   }
 }
 
-async function handleLogin(req, body) {
-  // Bruteforce protection per IP + nick
-  const nick = normalizeNick(body.nick);
-  const password = typeof body.password === 'string' ? body.password : '';
-  if (!nick || password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) {
-    throw fail(400, 'Enter a valid nickname and password.');
-  }
+function roleRosterSection(role) {
+  if (role === 'Судья') return 'judges';
+  if (INSP_ROLES.has(role)) return 'insp';
+  if (FULL_ACCESS_ROLES.has(role)) return 'admins';
+  return null;
+}
 
-  // Rate limit per IP+nick combination
+function buildRoleRosters(data) {
+  const rosters = { judges: [], insp: [], admins: [] };
+  const approvedByNick = new Map();
+  for (const account of asArray(data.accessRequests)) {
+    if (!account || account.status !== 'approved' ||
+        typeof account.nick !== 'string' || !account.nick.trim() ||
+        !ROLES.includes(account.role) || isRevoked(data, account.nick)) continue;
+    const key = account.nick.trim().toLowerCase();
+    const previous = approvedByNick.get(key);
+    if (!previous || (Number(account.time) || 0) >= (Number(previous.time) || 0)) {
+      approvedByNick.set(key, account);
+    }
+  }
+  let generatedId = Date.now();
+  for (const account of approvedByNick.values()) {
+    const section = roleRosterSection(account.role);
+    if (!section) continue;
+    rosters[section].push({
+      id: account.id !== undefined && account.id !== null ? account.id : generatedId++,
+      nick: account.nick.trim(),
+      role: account.role,
+      vk: String(account.vk_url || account.vk || '').slice(0, 300),
+      discord: String(account.discord_id || account.discord || '').slice(0, 100),
+      strikes: 0,
+      warnings: 0
+    });
+  }
+  return rosters;
+}
+
+async function fillEmptyRoleLists(data) {
+  if (!isPlainObject(data)) return data;
+  const rosters = buildRoleRosters(data);
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    if (asArray(data[section]).length > 0) continue;
+    const roster = rosters[section];
+    if (!roster.length) continue;
+    data[section] = roster;
+    try {
+      await writePortalKey(section, roster);
+    } catch (error) {
+      console.error('[Portal API] Failed to persist role list ' + section + ':', error && error.message);
+    }
+  }
+  return data;
+}
+
+function loginRateKey(req, nick) {
   const forwarded = req.headers && (req.headers['x-forwarded-for'] || req.headers['X-Forwarded-For']);
   const ip = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : 'unknown';
-  const rateKey = 'login:' + ip + ':' + nick;
-  const rateRecord = rateLimits.get(rateKey);
-  const now = Date.now();
-  if (!rateRecord || rateRecord.resetAt <= now) {
-    rateLimits.set(rateKey, { count: 1, resetAt: now + 10 * 60 * 1000 }); // 10 min window
-  } else {
-    rateRecord.count++;
-    if (rateRecord.count > 5) {
-      throw fail(429, 'Превышено максимальное число попыток входа (5 за 10 мин). Попробуйте через ' + Math.ceil((rateRecord.resetAt - now) / 60000) + ' минут.');
-    }
-  }
+  return 'login:' + ip + ':' + String(nick || '').trim().toLowerCase();
+}
 
-  const founderNick = nick.toLowerCase() === 'samuel_sung';
-  const legacyFounderAlias = nick === 'Founder';
-  if (founderNick || legacyFounderAlias) {
-    const founderPassword = String(process.env.FOUNDER_PASSWORD || '').trim();
-    if (founderPassword.length >= PASSWORD_MIN_LENGTH &&
-        founderPassword.length <= PASSWORD_MAX_LENGTH) {
-      const supplied = Buffer.from(password.trim(), 'utf8');
-      const expected = Buffer.from(founderPassword, 'utf8');
-      if (supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)) {
-        return { ...tokenUser('Samuel_Sung', 'Куратор ГОС', true), pending: false };
-      }
-    }
-    if (legacyFounderAlias) throw fail(401, 'Invalid nickname or password.');
+function assertLoginRateLimit(req, nick) {
+  const key = loginRateKey(req, nick);
+  const record = rateLimits.get(key);
+  if (record && record.resetAt > Date.now() && record.count >= 5) {
+    throw fail(429, 'Превышено максимальное число попыток входа (5 за 10 мин). Попробуйте через ' +
+      Math.ceil((record.resetAt - Date.now()) / 60000) + ' минут.');
   }
-  if (!NICK_PATTERN.test(nick)) throw fail(401, 'Invalid nickname or password.');
+  return key;
+}
+
+function recordLoginRateFailure(key) {
+  const now = Date.now();
+  const record = rateLimits.get(key);
+  if (!record || record.resetAt <= now) {
+    rateLimits.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+  } else {
+    record.count++;
+  }
+}
+
+async function handleLogin(req, body) {
+  const nick = normalizeNick(body.nick);
+  const password = typeof body.password === 'string' ? body.password.trim() : '';
+  const rateKey = assertLoginRateLimit(req, nick);
+
+  if (nick.toLowerCase() === 'samuel_sung') {
+    const founderPassword = String(process.env.FOUNDER_PASSWORD || '').trim();
+    if (founderPassword && timingSafeStringEqual(password, founderPassword)) {
+      rateLimits.delete(rateKey);
+      return tokenUser('Samuel_Sung', 'Куратор ГОС', true);
+    }
+    const data = await readPortalData();
+    const founderAccount = findAccount(data, 'Samuel_Sung');
+    if (founderAccount && isValidPasswordRecord(founderAccount) &&
+        await verifyPassword(password, founderAccount)) {
+      rateLimits.delete(rateKey);
+      return tokenUser('Samuel_Sung', 'Куратор ГОС', true);
+    }
+    recordLoginRateFailure(rateKey);
+    throw fail(401, 'Неверный пароль');
+  }
 
   const data = await readPortalData();
   const account = findAccount(data, nick);
-  if (!account || !await verifyPassword(password, account) || isRevoked(data, account.nick)) {
-    throw fail(401, 'Invalid nickname or password.');
+  if (!account) throw fail(401, 'Аккаунт с таким ником не найден');
+  if (account.status === 'pending') {
+    throw fail(403, 'Ваша заявка ещё ожидает одобрения следящими');
   }
-  if (account.status === 'pending') return pendingUser(account);
+  if (account.status === 'rejected' || isRevoked(data, account.nick)) {
+    throw fail(403, 'Доступ к порталу отклонён или отозван');
+  }
+  if (!await verifyPassword(password, account)) {
+    recordLoginRateFailure(rateKey);
+    throw fail(401, 'Неверный пароль');
+  }
   if (account.status !== 'approved' || !ROLES.includes(account.role)) {
-    throw fail(401, 'Invalid nickname or password.');
+    throw fail(403, 'Доступ к порталу отклонён или отозван');
   }
-  return { ...tokenUser(account.nick, account.role), pending: false };
+  rateLimits.delete(rateKey);
+  return tokenUser(account.nick, account.role, false, {
+    id: account.id,
+    vk: account.vk_url || account.vk || '',
+    discord: account.discord_id || account.discord || ''
+  });
 }
 
 async function handleRegister(req, body) {
@@ -807,35 +889,70 @@ async function handleRegister(req, body) {
 async function handleSync(req) {
   const claims = authenticateRequest(req);
   const data = await readPortalData();
-  const { account } = authorizeClaims(claims, data);
+
   if (claims.type === 'pending') {
-    if (account.status === 'approved' && isRevoked(data, account.nick)) {
+    const request = findCurrentAccount(data, claims);
+    if (!request) throw fail(401, 'Session is no longer valid.');
+    if (request.status === 'approved' && isRevoked(data, request.nick)) {
       throw fail(401, 'Session is no longer valid.');
     }
-    if (account.status === 'approved' && ROLES.includes(account.role)) {
-      const active = tokenUser(account.nick, account.role);
+    if (request.status === 'approved' && ROLES.includes(request.role)) {
+      await fillEmptyRoleLists(data);
+      const active = tokenUser(request.nick, request.role, false, {
+        id: request.id,
+        vk: request.vk_url || request.vk || '',
+        discord: request.discord_id || request.discord || ''
+      });
       return {
+        ok: true,
         ...active,
         pending: false,
         data: publicData(data, CLOUD_KEYS)
       };
     }
     return {
+      ok: true,
       pending: true,
-      status: account.status,
-      data: { accessRequests: [sanitize(account)] }
+      status: request.status,
+      data: { accessRequests: [sanitize(request)] }
     };
   }
+
+  if (claims.type === 'founder' || claims.founder === true || claims.isFounder === true) {
+    await fillEmptyRoleLists(data);
+    return {
+      ok: true,
+      user: { nick: 'Samuel_Sung', role: 'Куратор ГОС', isFounder: true, status: 'approved' },
+      data: publicData(data, CLOUD_KEYS)
+    };
+  }
+
+  const account = findAccount(data, claims.nick);
+  if (!account || account.status !== 'approved' || isRevoked(data, account.nick) ||
+      !ROLES.includes(account.role)) {
+    throw fail(401, 'Session is no longer valid.');
+  }
+  await fillEmptyRoleLists(data);
   return {
-    pending: false,
+    ok: true,
+    user: { nick: account.nick, role: account.role, status: 'approved' },
     data: publicData(data, CLOUD_KEYS)
   };
 }
 
 async function handleSave(req, body) {
   const key = typeof body.key === 'string' ? body.key : '';
-  let value = typeof body.value === 'string' ? body.value : '';
+  // Клиент передаёт value как JSON-значение (массив, объект или строку).
+  // Строковое значение допустимо для announcements, поэтому не приводим объекты к пустой строке.
+  let value = body.value === undefined || body.value === null ? '' : body.value;
   if (!CLOUD_KEYS.has(key)) throw fail(400, 'Unknown portal section.');
+  if (key !== 'announcements' && typeof value === 'string' &&
+      value.trim() && (value.startsWith('[') || value.startsWith('{'))) {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed !== null && typeof parsed === 'object') value = parsed;
+    } catch {}
+  }
   const claims = authenticateRequest(req);
   const data = await readPortalData();
   // Жесткая серверная проверка RBAC: не доверяем client-sent данным
@@ -997,7 +1114,14 @@ async function handleResetPassword(req, body) {
     catch { console.error('[Portal API] Failed to roll back password after reset-code write failure.'); }
     throw error;
   }
-  return { ...tokenUser(account.nick, account.role), pending: false };
+  return {
+    ...tokenUser(account.nick, account.role, false, {
+      id: account.id,
+      vk: account.vk_url || account.vk || '',
+      discord: account.discord_id || account.discord || ''
+    }),
+    pending: false
+  };
 }
 
 async function handleGenerateResetCode(req, body) {
@@ -1241,10 +1365,10 @@ module.exports = async function handler(req, res) {
   // Wrap entire handler in try/catch with proper error reporting
   try {
     if (req.method === 'OPTIONS') {
-      res.setHeader('Allow', 'POST, OPTIONS');
+      res.setHeader('Allow', 'GET, POST, OPTIONS');
       return send(res, 204, {});
     }
-    // Allow GET for rArrowLookup (public endpoint for registration screen)
+    // Allow GET for sync and the public rArrowLookup endpoint.
     if (req.method !== 'POST' && req.method !== 'GET') {
       res.setHeader('Allow', 'POST, GET, OPTIONS');
       return send(res, 405, { error: 'Method not allowed.' });
@@ -1259,7 +1383,9 @@ module.exports = async function handler(req, res) {
       body = {};
     } else {
       action = new URL(req.url || '/', 'https://localhost').searchParams.get('action');
-      body = requestBody(req);
+      body = action === 'sync' && (req.body === undefined || req.body === null || req.body === '')
+        ? {}
+        : requestBody(req);
       nick = body?.nick || '';
     }
 
@@ -1269,15 +1395,9 @@ module.exports = async function handler(req, res) {
           typeof login.user.nick !== 'string' || typeof login.user.role !== 'string') {
         throw fail(500, 'Login response is invalid.');
       }
-      result = {
-        ...login,
-        ok: true,
-        sessionToken: login.token,
-        nick: login.user.nick,
-        role: login.user.role
-      };
+      result = { ok: true, token: login.token, user: login.user };
     } else if (action === 'register') result = await handleRegister(req, body);
-    else if (action === 'sync' && Object.keys(body).length === 0) result = await handleSync(req);
+    else if (action === 'sync') result = await handleSync(req);
     else if (action === 'save') result = await handleSave(req, body);
     else if (action === 'profile') result = await handleProfile(req, body);
     else if (action === 'reset-password') result = await handleResetPassword(req, body);

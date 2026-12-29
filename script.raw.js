@@ -404,11 +404,15 @@ function normalizeUser(raw) {
   if (founder) {
     if (!nick || (!NICK_PATTERN.test(nick) && !['Founder', 'Samuel_Sung'].includes(nick))) return null;
     return {
-      nick, role, token, founder: true, isFounder: true, full: true, exp
+      nick, role, token, founder: true, isFounder: true, full: true, status: 'approved', exp
     };
   }
   if (!NICK_PATTERN.test(nick)) return null;
-  return { nick, role, token, exp };
+  const user = { nick, role, token, status: 'approved', exp };
+  if (raw.id !== undefined && raw.id !== null) user.id = raw.id;
+  if (typeof raw.vk === 'string') user.vk = raw.vk;
+  if (typeof raw.discord === 'string') user.discord = raw.discord;
+  return user;
 }
 
 function toast(msg, type = 'info') {
@@ -767,7 +771,7 @@ function openFounderModal() {
   $('#cancelM').addEventListener('click', closeModal);
   $('#founderForm').addEventListener('submit', async e => {
     e.preventDefault();
-    const password = $('#founderPassword').value;
+    const password = $('#founderPassword').value.trim();
     const btn = $('#founderSubmit');
     const err = $('#founderModalErr');
     const remaining = getLoginLockRemaining(FOUNDER_GUARD_ID);
@@ -782,18 +786,9 @@ function openFounderModal() {
     btn.disabled = true; btn.textContent = 'Вход...';
     try {
       const result = await portalRequest('login', { nick: 'Samuel_Sung', password }, false);
-      const token = requireResponseSessionToken(result);
-      lastLoginTime = Date.now();
-      CLOUD_SYNC.setSessionToken(token);
-      const loginUser = responseLoginUser(result, 'Samuel_Sung');
-      if (!enterApp(createLoginSessionUser(loginUser, 'Samuel_Sung', token), { allowBeforeSync: true })) {
-        CLOUD_SYNC.setSessionToken('');
-        throw new Error('Не удалось загрузить данные портала.');
-      }
-      clearLoginGuard(FOUNDER_GUARD_ID);
+      await completePortalLogin(result, 'Samuel_Sung', FOUNDER_GUARD_ID, 'Вход Основателя выполнен: полный доступ');
       closeModal();
-      CLOUD_SYNC.pull();
-      return toast('Вход Основателя выполнен: полный доступ', 'ok');
+      return;
     } catch (error) {
       let errorMessage;
       if (error.status === 401) {
@@ -804,6 +799,8 @@ function openFounderModal() {
           return toast('Вход для Основателя заблокирован на 5 минут', 'err');
         }
         errorMessage = 'Неверный мастер-пароль. Осталось попыток: ' + (LOGIN_MAX_ATTEMPTS - guard.attempts);
+      } else if (error.status === 429) {
+        errorMessage = error.message || 'Слишком много попыток. Попробуйте позже.';
       } else if (error.status === 503) {
         errorMessage = 'Вход Основателя не настроен на сервере. Обратитесь к администратору.';
       } else {
@@ -815,8 +812,11 @@ function openFounderModal() {
       btn.disabled = false;
       btn.textContent = 'Войти';
     }
-    $('#founderPassword').value = '';
-    $('#founderPassword').focus();
+    const field = $('#founderPassword');
+    if (field) {
+      field.value = '';
+      field.focus();
+    }
   });
   setTimeout(() => $('#founderPassword')?.focus(), 0);
 }
@@ -966,7 +966,7 @@ function initAuthScreen() {
   loginForm.addEventListener('submit', async e => {
     e.preventDefault();
     const nick = clip($('#loginNick').value.trim(), 32);
-    const password = $('#loginPassword').value;
+    const password = $('#loginPassword').value.trim();
     if (!NICK_PATTERN.test(nick)) return toast('Проверьте формат ника Nick_Name', 'err');
     const guardId = loginGuardId(nick);
     const lockRemaining = getLoginLockRemaining(guardId);
@@ -987,30 +987,30 @@ function initAuthScreen() {
     }
     try {
       const result = await portalRequest('login', { nick, password }, false);
-      const token = requireResponseSessionToken(result);
-      lastLoginTime = Date.now();
-      CLOUD_SYNC.setSessionToken(token);
-      clearLoginGuard(guardId);
       if (result.pending) {
+        const token = requireResponseSessionToken(result);
+        lastLoginTime = Date.now();
+        CLOUD_SYNC.setSessionToken(token);
+        clearLoginGuard(guardId);
         const pendingUser = responseLoginUser(result, nick);
         savePendingLogin(pendingUser);
         showPending(pendingUser);
-        await CLOUD_SYNC.pull();
+        await CLOUD_SYNC.sync();
         return;
       }
-      if (!enterApp(createLoginSessionUser(responseLoginUser(result, nick), nick, token), { allowBeforeSync: true })) {
-        CLOUD_SYNC.setSessionToken('');
-        return toast('Сессия сервера недействительна. Войдите снова.', 'err');
-      }
-      $('#loginPassword').value = '';
-      CLOUD_SYNC.pull();
-      toast('Вход выполнен.', 'ok');
+      await completePortalLogin(result, nick, guardId, 'Вход выполнен.');
+      const passwordField = $('#loginPassword');
+      if (passwordField) passwordField.value = '';
     } catch (error) {
-      failUserLogin(guardId, nick, error.status === 401
-        ? 'Неверный логин или пароль.'
-        : error.status === 503
-          ? 'Сервис входа временно не настроен. Обратитесь к администратору.'
-          : error.message);
+      if (error.status === 400 || error.status === 403 || error.status === 429) {
+        toast(error.message || 'Не удалось выполнить вход.', 'err');
+      } else {
+        failUserLogin(guardId, nick, error.status === 401
+          ? (error.message || 'Неверный пароль.')
+          : error.status === 503
+            ? 'Сервис входа временно не настроен. Обратитесь к администратору.'
+            : (error.message || 'Не удалось выполнить вход. Попробуйте снова.'));
+      }
     } finally {
       if (loginButton) {
         loginButton.disabled = false;
@@ -1156,16 +1156,8 @@ async function completePasswordRecovery(nick, code, newPassword) {
   }
   try {
     const result = await portalRequest('reset-password', { nick, code, newPassword }, false);
-    const token = requireResponseSessionToken(result);
-    CLOUD_SYNC.setSessionToken(token);
-    if (!await CLOUD_SYNC.pull() ||
-        !enterApp({ ...result.user, token })) {
-      CLOUD_SYNC.setSessionToken('');
-      return toast('Пароль изменён, но вход не выполнен. Войдите с новым паролем.', 'err');
-    }
-    clearLoginGuard(guardId);
+    await completePortalLogin(result, nick, guardId, 'Доступ восстановлен. Вы вошли в портал.');
     closeModal();
-    toast('Доступ восстановлен. Вы вошли в портал.', 'ok');
   } catch (error) {
     if (error.status === 401) return failUserLogin(guardId, nick, 'Код неверный или срок его действия истёк.');
     toast(error.message, 'err');
@@ -1327,6 +1319,27 @@ function enterApp(rawUser, options = {}) {
   return true;
 }
 
+async function completePortalLogin(result, fallbackNick, guardId, successMessage) {
+  const token = requireResponseSessionToken(result);
+  const loginUser = createLoginSessionUser(responseLoginUser(result, fallbackNick), fallbackNick, token);
+  const user = normalizeUser(loginUser);
+  if (!user) throw new Error('Сервер вернул некорректные данные пользователя.');
+  lastLoginTime = Date.now();
+  CLOUD_SYNC.setSessionToken(token);
+  writeLocalData('session', user);
+  const sync = typeof CLOUD_SYNC.sync === 'function' ? CLOUD_SYNC.sync : CLOUD_SYNC.pull;
+  const synced = await sync();
+  if (synced === false && !CLOUD_SYNC.getSessionToken()) {
+    throw new Error('Сессия сервера недействительна. Войдите снова.');
+  }
+  if (!enterApp(user, { allowBeforeSync: true })) {
+    CLOUD_SYNC.setSessionToken('');
+    throw new Error('Не удалось открыть портал.');
+  }
+  if (guardId) clearLoginGuard(guardId);
+  if (successMessage) toast(successMessage, 'ok');
+}
+
 function logout() {
   localStorage.removeItem('gosPortal_session');
   if (CLOUD_SYNC) CLOUD_SYNC.setSessionToken('');
@@ -1375,27 +1388,31 @@ function initializeProfileSettings() {
   });
 }
 
+function findLocalAccountForUser(user, accounts) {
+  if (!user || typeof user.nick !== 'string') return null;
+  const nickKey = user.nick.trim().toLowerCase();
+  const list = Array.isArray(accounts) ? accounts : DB.get('accessRequests', []);
+  return (Array.isArray(list) ? list : [])
+    .filter(item => item && typeof item.nick === 'string' &&
+      item.nick.trim().toLowerCase() === nickKey)
+    .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0))[0] || null;
+}
+
 function openUserProfileSettings() {
   if (!state.user) return;
-  if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
-    return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
-  }
-  const nickKey = state.user.nick.trim().toLowerCase();
-  const account = DB.get('accessRequests', []).find(item =>
-    item && typeof item.nick === 'string' &&
-    item.nick.trim().toLowerCase() === nickKey &&
-    item.status === 'approved' && item.role === state.user.role);
-  if (!account || isRevokedUser(nickKey)) {
-    return toast('Не удалось подтвердить доступ к личному профилю.', 'err');
-  }
+  const account = findLocalAccountForUser(state.user) || {};
+  const displayNick = account.nick || state.user.nick;
+  const displayRole = account.role || state.user.role;
+  const initialVk = account.vk_url || account.vk || state.user.vk || '';
+  const initialDiscord = account.discord_id || account.discord || state.user.discord || '';
   openModal(
     '<h3>Настройки личного профиля</h3>' +
-    '<p class="modal-sub">' + esc(account.nick) + ' · ' + esc(account.role) + '</p>' +
+    '<p class="modal-sub">' + esc(displayNick) + ' · ' + esc(displayRole) + '</p>' +
     '<form id="profileSettingsForm">' +
       '<label style="font-size:12px;color:var(--muted)">ВКонтакте (ссылка, ID или @имя)</label>' +
-      '<input type="text" id="profileVk" maxlength="120" value="' + esc(account.vk_url || account.vk || '') + '" placeholder="https://vk.ru/id...">' +
+      '<input type="text" id="profileVk" maxlength="120" value="' + esc(initialVk) + '" placeholder="https://vk.ru/id...">' +
       '<label style="font-size:12px;color:var(--muted)">Discord (имя пользователя или ID)</label>' +
-      '<input type="text" id="profileDiscord" maxlength="100" value="' + esc(account.discord_id || account.discord || '') + '" placeholder="username или ID">' +
+      '<input type="text" id="profileDiscord" maxlength="100" value="' + esc(initialDiscord) + '" placeholder="username или ID">' +
       '<hr style="border:0;border-top:1px solid var(--glass-brd);margin:16px 0">' +
       '<p class="modal-sub">Чтобы сменить пароль, заполните все три поля ниже.</p>' +
       '<label style="font-size:12px;color:var(--muted)">Текущий пароль</label>' +
@@ -1413,20 +1430,7 @@ function openUserProfileSettings() {
   $('#profileVk').focus();
   $('#profileSettingsForm').addEventListener('submit', async event => {
     event.preventDefault();
-    if (!state.user || !enforceCurrentSession()) return;
-    if (!CLOUD_SYNC || !CLOUD_SYNC.isReady()) {
-      return toast('Данные Firebase ещё загружаются. Попробуйте снова через несколько секунд.', 'info');
-    }
-
-    const latest = DB.get('accessRequests', []);
-    const currentNick = state.user.nick.trim().toLowerCase();
-    const target = latest.find(item =>
-      item && typeof item.nick === 'string' &&
-      item.nick.trim().toLowerCase() === currentNick &&
-      item.status === 'approved' && item.role === state.user.role);
-    if (!target || isRevokedUser(currentNick)) {
-      return toast('Доступ изменился. Обновите страницу и войдите снова.', 'err');
-    }
+    if (!state.user) return;
 
     const vkInput = $('#profileVk').value.trim();
     const vk = normalizeVkUrl(vkInput);
@@ -1449,14 +1453,21 @@ function openUserProfileSettings() {
       if (newPassword !== confirmPassword) return toast('Новые пароли не совпадают.', 'err');
     }
 
-    const oldVk = normalizeVkUrl(target.vk_url || target.vk || '');
-    const oldDiscord = normalizeDiscordContact(target.discord_id || target.discord || '') || '';
+    const latest = DB.get('accessRequests', []);
+    const currentAccount = findLocalAccountForUser(state.user, latest);
+    const oldVk = normalizeVkUrl(
+      currentAccount ? currentAccount.vk_url || currentAccount.vk || '' : state.user.vk || ''
+    );
+    const oldDiscord = normalizeDiscordContact(
+      currentAccount ? currentAccount.discord_id || currentAccount.discord || '' : state.user.discord || ''
+    ) || '';
     const contactsChanged = oldVk !== vk || oldDiscord !== discord;
     if (!contactsChanged && !passwordFieldsUsed) {
       return toast('Изменений нет.', 'info');
     }
+    let result;
     try {
-      await portalRequest('profile', {
+      result = await portalRequest('profile', {
         vk,
         discord,
         currentPassword: passwordFieldsUsed ? currentPassword : '',
@@ -1465,12 +1476,17 @@ function openUserProfileSettings() {
     } catch (error) {
       return toast(error.message, 'err');
     }
-    target.vk = vk;
-    target.vk_url = vk;
-    target.discord = discord;
-    target.discord_id = discord;
-    writeLocalData('accessRequests', latest);
-    const rosterSync = await syncUserToRoleList(target, false);
+    let rosterSync = { ok: true };
+    if (result && result.account) {
+      if (typeof result.account.vk === 'string') state.user.vk = result.account.vk;
+      if (typeof result.account.discord === 'string') state.user.discord = result.account.discord;
+      writeLocalData('session', state.user);
+      if (currentAccount) {
+        Object.assign(currentAccount, result.account);
+        writeLocalData('accessRequests', latest);
+        rosterSync = await syncUserToRoleList(currentAccount, false);
+      }
+    }
     logAction('Обновил личный профиль' + (passwordFieldsUsed ? ' и пароль' : ''));
     closeModal();
     render();
@@ -4500,7 +4516,7 @@ function createCloudSync() {
   }
 
   function expireSession() {
-    if (lastLoginTime && Date.now() - lastLoginTime < LOGIN_SESSION_GRACE_MS) return false;
+    if (state.user && lastLoginTime && Date.now() - lastLoginTime < LOGIN_SESSION_GRACE_MS) return false;
     const nick = state.user && state.user.nick;
     setSessionToken('');
     state.user = null;
@@ -4755,7 +4771,7 @@ function createCloudSync() {
   }
 
   return {
-    write, pull, start, protectReads,
+    write, pull, sync: pull, start, protectReads,
     getSessionToken: () => sessionToken,
     setSessionToken,
     isReady: () => ready
