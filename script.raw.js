@@ -3874,6 +3874,7 @@ function getAllApprovedUsers() {
           vk_url: rosterVk,
           discord: rosterDiscord,
           discord_id: rosterDiscord,
+          fraction: String(person.fraction || '').trim(),
           status: 'approved',
           time: Number(person.time) || 0,
           rosterSection: section
@@ -3881,6 +3882,7 @@ function getAllApprovedUsers() {
         continue;
       }
       if (!existing.role && rosterRole) existing.role = rosterRole;
+      if (!existing.fraction && person.fraction) existing.fraction = String(person.fraction).trim();
       if (!(existing.vk_url || existing.vk) && rosterVk) {
         existing.vk_url = rosterVk;
         existing.vk = rosterVk;
@@ -3910,6 +3912,7 @@ async function findApprovedUserForAction(id) {
 
 const R_ARROW_TOKEN_KEY = 'gosPortal_rArrowToken';
 const R_ARROW_SERVER_ID_KEY = 'gosPortal_rArrowServerId';
+const R_ARROW_DEFAULT_SERVER_ID = '30';
 const R_ARROW_LEGACY_CONFIG_KEY = DB_CONFIG.storagePrefix + 'rArrowConfig';
 let lastAutoRArrowSyncServer = '';
 
@@ -3940,12 +3943,15 @@ function getRArrowConfig() {
       }
       localStorage.removeItem(R_ARROW_LEGACY_CONFIG_KEY);
     }
-    serverId = String(serverId || '1');
+    serverId = String(serverId || '').trim();
+    // Старые версии автоматически сохраняли '1' как значение по умолчанию —
+    // заменяем его на сервер Love (30), если пользователь не выбрал другой сервер.
+    if (!serverId || serverId === '1') serverId = R_ARROW_DEFAULT_SERVER_ID;
     localStorage.setItem(R_ARROW_SERVER_ID_KEY, serverId);
     return { serverId, hasToken: Boolean(getRArrowToken()) };
   } catch (e) {
     console.error('[r-arrow] Не удалось прочитать настройки API из localStorage:', e);
-    return { serverId: '1', hasToken: Boolean(getRArrowToken()) };
+    return { serverId: R_ARROW_DEFAULT_SERVER_ID, hasToken: Boolean(getRArrowToken()) };
   }
 }
 
@@ -3957,7 +3963,7 @@ function saveRArrowConfig(config) {
       return false;
     }
     if (token) localStorage.setItem(R_ARROW_TOKEN_KEY, token);
-    localStorage.setItem(R_ARROW_SERVER_ID_KEY, String(config.serverId));
+    localStorage.setItem(R_ARROW_SERVER_ID_KEY, String(config.serverId || R_ARROW_DEFAULT_SERVER_ID));
     return true;
   } catch (e) {
     console.error('[r-arrow] Не удалось сохранить настройки API в localStorage:', e);

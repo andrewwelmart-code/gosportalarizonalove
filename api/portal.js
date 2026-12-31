@@ -11,6 +11,7 @@ const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
 const SERVER_CONFIG_KEY = 'serverConfig';
 const R_ARROW_CONFIG_FIELDS = ['rArrowToken', 'rArrowServerId'];
+const R_ARROW_DEFAULT_SERVER_ID = '30';
 const ROLES = [
   'Куратор ГОС', 'ГС ГОС', 'ЗГС ГОС', 'След. ГОС',
   'ГС ЦА', 'ЗГС ЦА', 'ПС ЦА', 'След. ЦА',
@@ -1601,7 +1602,7 @@ async function handleRArrowLookup(req, body) {
     serverConfig = {};
   }
   const token = String(process.env.R_ARROW_TOKEN || serverConfig.rArrowToken || '').trim();
-  const serverId = String(process.env.R_ARROW_SERVER_ID || serverConfig.rArrowServerId || '30').trim() || '30';
+  const serverId = String(process.env.R_ARROW_SERVER_ID || serverConfig.rArrowServerId || R_ARROW_DEFAULT_SERVER_ID).trim() || R_ARROW_DEFAULT_SERVER_ID;
   if (!token) {
     console.error('[r-arrow lookup] API token is not configured (R_ARROW_TOKEN or serverConfig.rArrowToken).');
     return { ok: true, found: false };
@@ -1677,7 +1678,9 @@ async function handleSaveServerConfig(req, body) {
   if (!claims || !FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required.');
   const config = {};
   if (body.rArrowToken !== undefined) config.rArrowToken = String(body.rArrowToken).trim();
-  if (body.rArrowServerId !== undefined) config.rArrowServerId = String(body.rArrowServerId).trim();
+  if (body.rArrowServerId !== undefined) {
+    config.rArrowServerId = String(body.rArrowServerId).trim() || R_ARROW_DEFAULT_SERVER_ID;
+  }
   if (Object.keys(config).length === 0) throw fail(400, 'No config fields provided.');
   const saved = await saveServerConfigToFirebase(config);
   if (!saved) throw fail(500, 'Failed to save server config to Firebase.');
@@ -1685,7 +1688,7 @@ async function handleSaveServerConfig(req, body) {
   return {
     ok: true,
     config: {
-      rArrowServerId: String(stored.rArrowServerId || ''),
+      rArrowServerId: String(stored.rArrowServerId || R_ARROW_DEFAULT_SERVER_ID),
       hasToken: Boolean(String(stored.rArrowToken || '').trim())
     }
   };
