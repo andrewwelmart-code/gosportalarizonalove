@@ -102,7 +102,7 @@ function getServerConfig(data) {
   return data[SERVER_CONFIG_KEY] || {};
 }
 
-function saveServerConfigToFirebase(newConfig) {
+async function saveServerConfigToFirebase(newConfig) {
   const allowed = {};
   for (const key of R_ARROW_CONFIG_FIELDS) {
     if (newConfig[key] !== undefined && newConfig[key] !== null) {
@@ -111,7 +111,8 @@ function saveServerConfigToFirebase(newConfig) {
   }
   if (Object.keys(allowed).length === 0) return false;
   try {
-    writePortalKey(SERVER_CONFIG_KEY, allowed);
+    const current = await fetchServerConfigFromFirebase();
+    await writePortalKey(SERVER_CONFIG_KEY, { ...current, ...allowed });
     return true;
   } catch (e) {
     console.error('[Portal API] Failed to save server config:', e);
@@ -119,9 +120,9 @@ function saveServerConfigToFirebase(newConfig) {
   }
 }
 
-function fetchServerConfigFromFirebase() {
+async function fetchServerConfigFromFirebase() {
   try {
-    const data = readPortalData();
+    const data = await readPortalData();
     return getServerConfig(data);
   } catch {
     return {};
@@ -1227,6 +1228,190 @@ async function handlePublicRequest(req, body, type) {
   return { ok: true };
 }
 
+const R_ARROW_API_BASE = 'https://r-arrow.ru/api/v1';
+const R_ARROW_NICK_FIELDS = ['nickname', 'nick', 'nick_name', 'player_nickname', 'playerNickname', 'game_nick'];
+const R_ARROW_ADMIN_ROLES = [
+  ['Куратор ГОС', /(^|[^а-яa-zё])куратор([^а-яa-zё]|$)/i],
+  ['ГС ГОС', /(^|[^а-яa-zё])гс\s*[-.:]?\s*гос([^а-яa-zё]|$)/i],
+  ['ЗГС ГОС', /(^|[^а-яa-zё])згс\s*[-.:]?\s*гос([^а-яa-zё]|$)/i],
+  ['След. ГОС', /(^|[^а-яa-zё])след(?:\.|ящий|ящая|ящие)?\s*[-.:]?\s*гос([^а-яa-zё]|$)/i],
+  ['ГС ЦА', /(^|[^а-яa-zё])гс\s*[-.:]?\s*ца([^а-яa-zё]|$)/i],
+  ['ЗГС ЦА', /(^|[^а-яa-zё])згс\s*[-.:]?\s*ца([^а-яa-zё]|$)/i],
+  ['ПС ЦА', /(^|[^а-яa-zё])пс\s*[-.:]?\s*ца([^а-яa-zё]|$)/i],
+  ['След. ЦА', /(^|[^а-яa-zё])след(?:\.|ящий|ящая|ящие)?\s*[-.:]?\s*ца([^а-яa-zё]|$)/i]
+];
+
+function rArrowNormalizeText(value) {
+  return String(value || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+}
+
+function rArrowRecordTexts(value, depth = 0, out = []) {
+  if (depth > 3 || value === null || value === undefined) return out;
+  if (typeof value === 'string' || typeof value === 'number') {
+    const text = String(value).trim();
+    if (text) out.push(text);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) rArrowRecordTexts(item, depth + 1, out);
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value)) rArrowRecordTexts(item, depth + 1, out);
+  }
+  return out;
+}
+
+function rArrowRecordNick(record) {
+  if (!record || typeof record !== 'object') return '';
+  for (const field of R_ARROW_NICK_FIELDS) {
+    const value = record[field];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+}
+
+function isInactiveRArrowRecord(record) {
+  if (!record || typeof record !== 'object') return false;
+  return record.active === false || record.is_active === false ||
+    record.disabled === true || record.is_disabled === true ||
+    record.archived === true || record.is_archived === true ||
+    record.fired === true || record.is_fired === true;
+}
+
+function findMatchingRArrowRecord(value, normalizedNick, depth = 0) {
+  if (depth > 6 || value === null || typeof value !== 'object') return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const match = findMatchingRArrowRecord(item, normalizedNick, depth + 1);
+      if (match) return match;
+    }
+    return null;
+  }
+  const nickname = rArrowRecordNick(value);
+  if (nickname && nickname.toLowerCase() === normalizedNick) return value;
+  for (const item of Object.values(value)) {
+    if (item && typeof item === 'object') {
+      const match = findMatchingRArrowRecord(item, normalizedNick, depth + 1);
+      if (match) return match;
+    }
+  }
+  return null;
+}
+
+function rArrowAdminRoleFromRecord(record, fallback) {
+  const texts = rArrowRecordTexts(record).map(rArrowNormalizeText);
+  const joined = ' ' + texts.join(' | ') + ' ';
+  for (const [role, pattern] of R_ARROW_ADMIN_ROLES) {
+    if (pattern.test(joined)) return role;
+  }
+  return fallback;
+}
+
+function extractRArrowLeaderRank(record, texts) {
+  const roleFields = ['rank_name', 'rank_title', 'position', 'role', 'post', 'title', 'rank'];
+  for (const field of roleFields) {
+    const value = record[field];
+    const text = typeof value === 'string'
+      ? value
+      : value && typeof value === 'object'
+        ? [value.name, value.title, value.label].filter(item => typeof item === 'string').join(' ')
+        : '';
+    const match = text.match(/[A-Za-zА-Яа-яЁё]{2,}\s*[-–]?\s*(9|10)(?![0-9])/);
+    if (match) return Number(match[1]);
+  }
+  const numeric = [];
+  for (const field of ['rank', 'rank_level', 'level', 'lvl', 'rank_number', 'rank_num']) {
+    const value = record[field];
+    if (typeof value === 'number' && Number.isFinite(value)) numeric.push(value);
+    else if (typeof value === 'string' && /^\d{1,2}$/.test(value.trim())) numeric.push(Number(value.trim()));
+    else if (value && typeof value === 'object') {
+      for (const nested of [value.level, value.number, value.rank, value.id]) {
+        if (typeof nested === 'number' && Number.isFinite(nested)) numeric.push(nested);
+        else if (typeof nested === 'string' && /^\d{1,2}$/.test(nested.trim())) numeric.push(Number(nested.trim()));
+      }
+    }
+  }
+  if (numeric.includes(10)) return 10;
+  if (numeric.includes(9)) return 9;
+  for (const text of texts) {
+    const match = text.match(/[A-Za-zА-Яа-яЁё]{2,}\s*[-–]?\s*(9|10)(?![0-9])/);
+    if (match) return Number(match[1]);
+  }
+  return 0;
+}
+
+function mapRArrowLeaderRole(record) {
+  if (!record || typeof record !== 'object') return '';
+  const rawTexts = rArrowRecordTexts(record);
+  const texts = rawTexts.map(rArrowNormalizeText);
+  const joined = ' | ' + texts.join(' | ') + ' | ';
+  const isInsp = /(^|[^а-яa-z])(insp|инсп)([^а-яa-z]|$)/i.test(joined);
+  const isGov = /(^|[^а-яa-z])(gov|гов|губерн|правительств)([^а-яa-z]|$)/i.test(joined);
+
+  if (/вице[-\s]?губернатор/.test(joined)) return 'Вице-губернатор';
+  if (/(^|\|\s*)(зам\.?|заместитель)[^|]{0,25}(главы\s*)?insp\s*(\||$)/.test(joined)) return 'Зам. Главы Insp';
+  if (/(^|\|\s*)глава\s*insp\s*(\||$)/.test(joined)) return 'Глава Insp';
+  if (/(^|[^а-я])губернатор([^а-я]|$)/.test(joined) && !/вице/.test(joined)) return 'Губернатор';
+
+  const rank = extractRArrowLeaderRank(record, rawTexts);
+  const deputyFlag = record.is_deputy === true || record.deputy === true ||
+    /(^|[^а-яa-z])(зам|заместитель|deputy|vice|вице)([^а-яa-z]|$)/i.test(joined);
+  const leaderFlag = record.is_leader === true || record.leader === true ||
+    /(^|[^а-яa-z])(лидер|leader|глава|head)([^а-яa-z]|$)/i.test(joined);
+
+  if (rank === 9 || deputyFlag) return isInsp ? 'Зам. Главы Insp' : 'Вице-губернатор';
+  if (rank === 10 || leaderFlag) return isInsp ? 'Глава Insp' : 'Губернатор';
+  if (isInsp) return 'Глава Insp';
+  if (isGov) return 'Губернатор';
+  return '';
+}
+
+function mapRArrowGenericRole(record) {
+  if (!record || typeof record !== 'object') return '';
+  const joined = ' | ' + rArrowRecordTexts(record).map(rArrowNormalizeText).join(' | ') + ' | ';
+  if (/(^|[^а-яa-z])(судья|судьи|judge)([^а-яa-z]|$)/i.test(joined) ||
+      record.is_judge === true || record.judge === true) return 'Судья';
+  const adminRole = rArrowAdminRoleFromRecord(record, '');
+  if (adminRole) return adminRole;
+  if (/(^|[^а-яa-z])(админ|следящ|куратор)([^а-яa-z]|$)/i.test(joined) ||
+      record.is_admin === true || record.admin === true) return 'След. ГОС';
+  const leaderRole = mapRArrowLeaderRole(record);
+  if (leaderRole) return leaderRole;
+  return '';
+}
+
+function rArrowSocialContact(record, fields) {
+  for (const source of [record, record && record.social, record && record.socials, record && record.contacts]) {
+    if (!source || typeof source !== 'object') continue;
+    for (const field of fields) {
+      const value = source[field];
+      if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 300);
+      if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    }
+  }
+  return '';
+}
+
+async function fetchRArrowJson(pathname, params, token) {
+  const url = R_ARROW_API_BASE + pathname + '?' + new URLSearchParams(params).toString();
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(9000)
+    });
+    if (!response.ok) return null;
+    const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !contentType.includes('json')) return null;
+    return await response.json();
+  } catch (error) {
+    console.error('[r-arrow lookup] Upstream request failed for ' + pathname + ':', error && error.message);
+    return null;
+  }
+}
+
 async function handleRArrowLookup(req, body) {
   // R-arrow lookup - publicly accessible with rate limiting (15 requests/10min per IP)
   const forwarded = req.headers && (req.headers['x-forwarded-for'] || req.headers['X-Forwarded-For']);
@@ -1243,114 +1428,88 @@ async function handleRArrowLookup(req, body) {
     }
   }
 
-  // Determine token: from env var → serverConfig (Firebase) → fallback to empty
-  let token = String(process.env.R_ARROW_TOKEN || '').trim();
-  if (!token) {
-    try {
-      const serverConfig = fetchServerConfigFromFirebase();
-      token = serverConfig.rArrowToken || '';
-    } catch {
-      token = '';
-    }
+  let nick = String(body?.nick || req.query?.nick || '').trim();
+  if (!nick) {
+    try { nick = String(new URL(req.url || '/', 'https://localhost').searchParams.get('nick') || '').trim(); } catch {}
   }
+  const normalizedNick = nick.toLowerCase();
+  if (!nick || nick.length > 32) return { ok: true, found: false };
 
-  // Determine server_id: env var → serverConfig → default '30'
-  const serverId = String(process.env.R_ARROW_SERVER_ID ||
-    (fetchServerConfigFromFirebase().rArrowServerId || '30'));
-
-// Prepare API endpoints
-  const baseUrl = 'https://r-arrow.ru/api/v1';
-  const query = new URLSearchParams({ server_id: serverId });
-
-  // Make parallel requests to r-arrow API
-  const judgesUrl = baseUrl + '/judges?' + query.toString() + '&search=' + encodeURIComponent(String(body?.nick || req.query?.nick || '').trim());
-  const leadersUrl = baseUrl + '/leaders/social?' + query.toString() + '&search=' + encodeURIComponent(String(body?.nick || req.query?.nick || '').trim());
-
-  let judgesData, leadersData;
+  // Determine token and server_id: env var → serverConfig (Firebase) → defaults
+  let serverConfig = {};
   try {
-    const judgesFetch = fetch(judgesUrl, {
-      method: 'GET',
-      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
-    });
-    const leadersFetch = fetch(leadersUrl, {
-      method: 'GET',
-      headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
-    });
-    [judgesData, leadersData] = await Promise.all([judgesFetch, leadersFetch]);
-  } catch (error) {
-    console.error('[r-arrow lookup] Fetch failed:', error && error.message);
+    serverConfig = await fetchServerConfigFromFirebase();
+  } catch {
+    serverConfig = {};
+  }
+  const token = String(process.env.R_ARROW_TOKEN || serverConfig.rArrowToken || '').trim();
+  const serverId = String(process.env.R_ARROW_SERVER_ID || serverConfig.rArrowServerId || '30').trim() || '30';
+  if (!token) {
+    console.error('[r-arrow lookup] API token is not configured (R_ARROW_TOKEN or serverConfig.rArrowToken).');
     return { ok: true, found: false };
   }
 
-  // Helper to find matching record by nickname
-  function findMatchingRecord(value, normalizedNick, depth = 0) {
-    if (depth > 5 || value === null || typeof value !== 'object') return null;
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const match = findMatchingRecord(item, normalizedNick, depth + 1);
-        if (match) return match;
-      }
-      return null;
-    }
-    const nickname = [value.nickname, value.nick, value.player_nickname]
-      .find(item => typeof item === 'string' && item.trim());
-    if (nickname && nickname.trim().toLowerCase() === normalizedNick) return value;
+  const searchParams = { server_id: serverId, search: nick };
+  const listParams = { server_id: serverId };
+  const endpoints = [
+    { key: 'adminsSocial', path: '/admins/social', params: searchParams },
+    { key: 'admins', path: '/admins', params: listParams },
+    { key: 'judges', path: '/judges', params: searchParams },
+    { key: 'leadersSocial', path: '/leaders/social', params: searchParams },
+    { key: 'leaders', path: '/leaders', params: searchParams },
+    { key: 'deputiesSocial', path: '/deputies/social', params: searchParams },
+    { key: 'deputies', path: '/deputies', params: searchParams },
+    { key: 'users', path: '/users', params: searchParams }
+  ];
+  const settled = await Promise.allSettled(endpoints.map(endpoint =>
+    fetchRArrowJson(endpoint.path, endpoint.params, token)));
+  const matches = {};
+  settled.forEach((result, index) => {
+    if (result.status !== 'fulfilled' || !result.value) return;
+    const record = findMatchingRArrowRecord(result.value, normalizedNick);
+    if (record && !isInactiveRArrowRecord(record)) matches[endpoints[index].key] = record;
+  });
 
-    for (const item of Object.values(value)) {
-      const match = findMatchingRecord(item, normalizedNick, depth + 1);
-      if (match) return match;
+  const pick = (...keys) => {
+    for (const key of keys) {
+      if (matches[key]) return matches[key];
     }
     return null;
+  };
+  const adminRecord = pick('adminsSocial', 'admins');
+  const judgeRecord = pick('judges');
+  const leaderRecord = pick('leadersSocial', 'leaders', 'deputiesSocial', 'deputies');
+  const userRecord = pick('users');
+
+  let record = null;
+  let role = '';
+  if (adminRecord) {
+    record = adminRecord;
+    role = rArrowAdminRoleFromRecord(adminRecord, 'След. ГОС');
+  } else if (judgeRecord) {
+    record = judgeRecord;
+    role = 'Судья';
+  } else if (leaderRecord) {
+    record = leaderRecord;
+    role = mapRArrowLeaderRole(leaderRecord) || mapRArrowGenericRole(leaderRecord);
+  } else if (userRecord) {
+    record = userRecord;
+    role = mapRArrowGenericRole(userRecord);
   }
-
-  function detectedRole(record, fallback) {
-    for (const field of ['rank_name', 'role_name', 'position', 'role', 'rank']) {
-      const value = record && record[field];
-      const role = value && typeof value === 'object'
-        ? value.name || value.title
-        : value;
-      if (typeof role === 'string' && role.trim()) return role.trim().slice(0, 80);
-    }
-    return fallback;
-  }
-
-  function socialContact(record, fields) {
-    for (const source of [record, record && record.social, record && record.contacts]) {
-      if (!source || typeof source !== 'object') continue;
-      for (const field of fields) {
-        const value = source[field];
-        if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 300);
-        if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-      }
-    }
-    return '';
-  }
-
-  const normalizedNick = String(req.body?.nick || req.query?.nick || '').trim().toLowerCase();
-
-  // Search in judges first, then leaders
-  let judgeRecord, leaderRecord;
-  try {
-    judgeRecord = findMatchingRecord(judgesData, normalizedNick);
-    leaderRecord = findMatchingRecord(leadersData, normalizedNick);
-  } catch (e) {
-    console.error('[r-arrow lookup] Parse error:', e);
-  }
-
-  const record = judgeRecord || leaderRecord;
   if (!record) return { ok: true, found: false };
 
-  const role = judgeRecord ? 'Судья' : detectedRole(record, '');
-  const vk = socialContact(record, ['vk_url', 'vk', 'vk_link']);
-  const discord = socialContact(record, ['discord_id', 'discord', 'discord_username']);
+  const relatedRecords = [record, ...Object.values(matches).filter(item => item !== record)];
+  const vk = relatedRecords.map(item => rArrowSocialContact(item, ['vk_url', 'vk', 'vk_link', 'vk_href', 'vkontakte'])).find(Boolean) || '';
+  const discord = relatedRecords.map(item => rArrowSocialContact(item, ['discord_id', 'discord', 'discord_username', 'discord_tag'])).find(Boolean) || '';
+  const nickname = (rArrowRecordNick(record) || nick).slice(0, 32);
 
   return {
     ok: true,
     found: true,
-    nickname: String((record && (record.nickname || record.nick || record.player_nickname)) || '').slice(0, 32),
-    detectedRole: role,
-    vk_url: vk || '',
-    discord_id: discord || ''
+    nickname,
+    detectedRole: role || '',
+    vk_url: vk,
+    discord_id: discord
   };
 }
 
@@ -1362,9 +1521,16 @@ async function handleSaveServerConfig(req, body) {
   if (body.rArrowToken !== undefined) config.rArrowToken = String(body.rArrowToken).trim();
   if (body.rArrowServerId !== undefined) config.rArrowServerId = String(body.rArrowServerId).trim();
   if (Object.keys(config).length === 0) throw fail(400, 'No config fields provided.');
-  const saved = saveServerConfigToFirebase(config);
+  const saved = await saveServerConfigToFirebase(config);
   if (!saved) throw fail(500, 'Failed to save server config to Firebase.');
-  return { ok: true, config: fetchServerConfigFromFirebase() };
+  const stored = await fetchServerConfigFromFirebase();
+  return {
+    ok: true,
+    config: {
+      rArrowServerId: String(stored.rArrowServerId || ''),
+      hasToken: Boolean(String(stored.rArrowToken || '').trim())
+    }
+  };
 }
 
 module.exports = async function handler(req, res) {
@@ -1412,6 +1578,8 @@ module.exports = async function handler(req, res) {
       result = await handlePublicRequest(req, body, action);
     } else if (action === 'rArrowLookup') {
       result = await handleRArrowLookup(req, body);
+    } else if (action === 'saveServerConfig') {
+      result = await handleSaveServerConfig(req, body);
     } else {
       throw fail(400, 'Unsupported action.');
     }

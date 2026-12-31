@@ -841,7 +841,7 @@ function initAuthScreen() {
   const lookupButton = document.createElement('button');
   lookupButton.type = 'button';
   lookupButton.className = 'btn btn-outline';
-  lookupButton.textContent = 'Я лидер / зам / судья (подтянуть с r-arrow)';
+  lookupButton.textContent = 'Я лидер / зам / судья / админ (подтянуть с r-arrow)';
   lookupButton.style.margin = '8px 0';
   const lookupStatus = document.createElement('div');
   lookupStatus.setAttribute('role', 'status');
@@ -897,20 +897,24 @@ function initAuthScreen() {
         lookupStatus.textContent = 'Ошибка сервера при проверке r-arrow. Попробуйте снова.';
         return;
       }
-      if (payload && payload.found === true && payload.detectedRole && REGISTRATION_ROLES.includes(payload.detectedRole)) {
-        sel.value = payload.detectedRole;
+      if (payload && payload.found === true) {
+        const detectedRole = typeof payload.detectedRole === 'string' ? payload.detectedRole.trim() : '';
+        const roleMatched = Boolean(detectedRole && REGISTRATION_ROLES.includes(detectedRole));
+        if (roleMatched) sel.value = detectedRole;
         applyVk.value = payload.vk_url || '';
         applyDiscord.value = payload.discord_id || '';
         applyNoVk.checked = !payload.vk_url;
         updateContactRequirements();
-        verifiedRArrowProfile = { nick: nick.toLowerCase(), role: payload.detectedRole };
-        lookupStatus.textContent = 'Профиль найден на r-arrow! Контакты подставлены — придумайте пароль и отправьте заявку';
-      } else if (payload && payload.found === true) {
-        verifiedRArrowProfile = null;
-        lookupStatus.textContent = 'Профиль найден, но должность не удалось сопоставить. Выберите её вручную, укажите ВК или Discord и отправьте обычную заявку.';
+        if (roleMatched) {
+          verifiedRArrowProfile = { nick: nick.toLowerCase(), role: detectedRole };
+          lookupStatus.textContent = 'Профиль найден на r-arrow! Должность и контакты подставлены — придумайте пароль и отправьте заявку';
+        } else {
+          verifiedRArrowProfile = null;
+          lookupStatus.textContent = 'Профиль найден на r-arrow! Контакты подставлены, но должность не удалось сопоставить — выберите её вручную и отправьте заявку.';
+        }
       } else {
         verifiedRArrowProfile = null;
-        lookupStatus.textContent = 'Ник не найден среди действующих лидеров, замов и судей r-arrow — просто укажите ВК или Discord вручную';
+        lookupStatus.textContent = 'Ник не найден среди действующих лидеров, замов, судей и администрации r-arrow — просто укажите ВК или Discord вручную';
       }
     } catch (error) {
       console.error('[r-arrow lookup] Profile lookup failed:', error);
@@ -4030,7 +4034,7 @@ function renderAllUsers(root) {
     '</p></div>' +
     (canManage ? '<div class="panel glass" style="margin-bottom:14px">' +
       '<h3 style="margin-bottom:8px">Синхронизация r-arrow</h3>' +
-      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">Ключ сохраняется в localStorage этого браузера. Если R_ARROW_TOKEN задан в Netlify, серверный ключ имеет приоритет. Не используйте общий компьютер.</p>' +
+      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">Ключ сохраняется на сервере портала (чтобы подтягивание профилей на форме регистрации работало для всех) и в localStorage этого браузера. Если R_ARROW_TOKEN задан в переменных окружения, он имеет приоритет.</p>' +
       '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">' +
         '<label style="display:grid;gap:5px;font-size:12px;color:var(--muted)">Server ID' +
           '<input type="number" id="rArrowServerId" min="1" step="1" value="' + esc(rArrowConfig.serverId) + '" style="min-width:100px"></label>' +
@@ -4053,7 +4057,7 @@ function renderAllUsers(root) {
   if (input) input.addEventListener('input', () => paintAllUsers(root));
   paintAllUsers(root);
   if (canManage) {
-    $('#saveRArrowConfig')?.addEventListener('click', () => {
+    $('#saveRArrowConfig')?.addEventListener('click', async () => {
       if (!hasFullAccess()) return;
       const serverId = $('#rArrowServerId')?.value.trim() || '';
       if (!/^[1-9]\d*$/.test(serverId)) return toast('Server ID должен быть положительным целым числом.', 'err');
@@ -4061,16 +4065,32 @@ function renderAllUsers(root) {
       const token = tokenInput?.value.trim() || '';
       const hadSavedToken = Boolean(getRArrowToken());
       if (!saveRArrowConfig({ serverId, apiToken: token })) return;
-      if (tokenInput) {
-        tokenInput.value = '';
-        tokenInput.placeholder = 'Ключ сохранён; пустое поле оставит его без изменений';
+      const saveButton = $('#saveRArrowConfig');
+      if (saveButton) { saveButton.disabled = true; saveButton.textContent = 'Сохранение...'; }
+      try {
+        const payload = { rArrowServerId: serverId };
+        if (token) payload.rArrowToken = token;
+        await portalRequest('saveServerConfig', payload);
+        if (tokenInput) {
+          tokenInput.value = '';
+          tokenInput.placeholder = 'Ключ сохранён; пустое поле оставит его без изменений';
+        }
+        toast(token
+          ? 'API-ключ и Server ID сохранены на сервере портала и в этом браузере.'
+          : hadSavedToken
+            ? 'Server ID сохранён; ранее сохранённый ключ не изменён.'
+            : 'Server ID сохранён; укажите API-ключ r-arrow, чтобы подтягивание профилей работало.',
+          token || hadSavedToken ? 'ok' : 'info');
+      } catch (error) {
+        console.error('[r-arrow] Не удалось сохранить настройки на сервере:', error);
+        toast('Настройки сохранены в этом браузере, но не на сервере портала: ' +
+          (error && error.message ? error.message : 'ошибка сервера'), 'err');
+      } finally {
+        if (saveButton && saveButton.isConnected) {
+          saveButton.disabled = false;
+          saveButton.textContent = 'Сохранить ключ';
+        }
       }
-      toast(token
-        ? 'API-ключ и Server ID сохранены в localStorage этого браузера.'
-        : hadSavedToken
-          ? 'Server ID сохранён; ранее сохранённый ключ не изменён.'
-          : 'Server ID сохранён; API-ключ должен быть настроен в Netlify или сохранён здесь.',
-        token || hadSavedToken ? 'ok' : 'info');
     });
     $('#syncRArrow')?.addEventListener('click', () => syncRArrowSocial(root));
     if (rArrowConfig.serverId) {
