@@ -349,7 +349,6 @@ const esc = escapeHTML;
 const clip = (value, max) => String(value ?? '').slice(0, max);
 function applyInputLimits(root = document) {
   root.querySelectorAll('input, textarea').forEach(field => {
-    if (field.id === 'rArrowToken') return;
     let maxLength;
     if (field.tagName === 'TEXTAREA') {
       maxLength = Math.min(field.maxLength < 0 ? 2000 : field.maxLength, 2000);
@@ -3914,7 +3913,6 @@ const R_ARROW_TOKEN_KEY = 'gosPortal_rArrowToken';
 const R_ARROW_SERVER_ID_KEY = 'gosPortal_rArrowServerId';
 const R_ARROW_DEFAULT_SERVER_ID = '30';
 const R_ARROW_LEGACY_CONFIG_KEY = DB_CONFIG.storagePrefix + 'rArrowConfig';
-let lastAutoRArrowSyncServer = '';
 
 function getRArrowToken() {
   try {
@@ -3952,23 +3950,6 @@ function getRArrowConfig() {
   } catch (e) {
     console.error('[r-arrow] Не удалось прочитать настройки API из localStorage:', e);
     return { serverId: R_ARROW_DEFAULT_SERVER_ID, hasToken: Boolean(getRArrowToken()) };
-  }
-}
-
-function saveRArrowConfig(config) {
-  try {
-    const token = String(config.apiToken || '').trim();
-    if (/[\r\n]/.test(token)) {
-      toast('API-ключ содержит недопустимые символы переноса строки.', 'err');
-      return false;
-    }
-    if (token) localStorage.setItem(R_ARROW_TOKEN_KEY, token);
-    localStorage.setItem(R_ARROW_SERVER_ID_KEY, String(config.serverId || R_ARROW_DEFAULT_SERVER_ID));
-    return true;
-  } catch (e) {
-    console.error('[r-arrow] Не удалось сохранить настройки API в localStorage:', e);
-    toast('Не удалось сохранить настройки r-arrow в localStorage этого браузера.', 'err');
-    return false;
   }
 }
 
@@ -4192,7 +4173,6 @@ function bindDiscordCopyButtons(root) {
 function renderAllUsers(root) {
   const canManage = hasFullAccess();
   const canRevoke = canRevokeOrDeleteUsers();
-  const rArrowConfig = canManage ? getRArrowConfig() : null;
   root.innerHTML =
     '<div class="page-head"><h2>' + esc(SECTION_ACCESS.allUsers.title) + '</h2>' +
     '<p>Все одобренные пользователи портала. ' +
@@ -4202,19 +4182,6 @@ function renderAllUsers(root) {
         : 'Вы можете работать с контактами — изменения сохраняются в Firebase.'
       : 'Просмотр списка пользователей.') +
     '</p></div>' +
-    (canManage ? '<div class="panel glass" style="margin-bottom:14px">' +
-      '<h3 style="margin-bottom:8px">Синхронизация r-arrow</h3>' +
-      '<p class="muted" style="font-size:12.5px;margin-bottom:12px">Ключ сохраняется на сервере портала (чтобы подтягивание профилей на форме регистрации работало для всех) и в localStorage этого браузера. Если R_ARROW_TOKEN задан в переменных окружения, он имеет приоритет.</p>' +
-      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">' +
-        '<label style="display:grid;gap:5px;font-size:12px;color:var(--muted)">Server ID' +
-          '<input type="number" id="rArrowServerId" min="1" step="1" value="' + esc(rArrowConfig.serverId) + '" style="min-width:100px"></label>' +
-        '<label style="display:grid;gap:5px;font-size:12px;color:var(--muted)">API-ключ r-arrow' +
-          '<input type="password" id="rArrowToken" maxlength="2048" autocomplete="new-password" placeholder="' +
-            (rArrowConfig.hasToken ? 'Ключ сохранён; пустое поле оставит его без изменений' : 'Введите API-ключ') +
-            '" style="min-width:220px"></label>' +
-        '<button type="button" class="btn btn-outline" id="saveRArrowConfig">Сохранить ключ</button>' +
-        '<button type="button" class="btn btn-primary" id="syncRArrow">Синхронизировать с r-arrow</button>' +
-      '</div></div>' : '') +
     '<div class="ls-toolbar glass" style="flex-direction:row;align-items:center;flex-wrap:wrap;gap:12px">' +
       '<input type="text" id="allUsersSearch" placeholder="Поиск по нику или должности..." autocomplete="off" maxlength="100" style="flex:1;min-width:220px">' +
       '<span class="ls-count" id="allUsersCount"></span>' +
@@ -4226,155 +4193,6 @@ function renderAllUsers(root) {
   const input = root.querySelector('#allUsersSearch');
   if (input) input.addEventListener('input', () => paintAllUsers(root));
   paintAllUsers(root);
-  if (canManage) {
-    $('#saveRArrowConfig')?.addEventListener('click', async () => {
-      if (!hasFullAccess()) return;
-      const serverId = $('#rArrowServerId')?.value.trim() || '';
-      if (!/^[1-9]\d*$/.test(serverId)) return toast('Server ID должен быть положительным целым числом.', 'err');
-      const tokenInput = $('#rArrowToken');
-      const token = tokenInput?.value.trim() || '';
-      const hadSavedToken = Boolean(getRArrowToken());
-      if (!saveRArrowConfig({ serverId, apiToken: token })) return;
-      const saveButton = $('#saveRArrowConfig');
-      if (saveButton) { saveButton.disabled = true; saveButton.textContent = 'Сохранение...'; }
-      try {
-        const payload = { rArrowServerId: serverId };
-        if (token) payload.rArrowToken = token;
-        await portalRequest('saveServerConfig', payload);
-        if (tokenInput) {
-          tokenInput.value = '';
-          tokenInput.placeholder = 'Ключ сохранён; пустое поле оставит его без изменений';
-        }
-        toast(token
-          ? 'API-ключ и Server ID сохранены на сервере портала и в этом браузере.'
-          : hadSavedToken
-            ? 'Server ID сохранён; ранее сохранённый ключ не изменён.'
-            : 'Server ID сохранён; укажите API-ключ r-arrow, чтобы подтягивание профилей работало.',
-          token || hadSavedToken ? 'ok' : 'info');
-      } catch (error) {
-        console.error('[r-arrow] Не удалось сохранить настройки на сервере:', error);
-        toast('Настройки сохранены в этом браузере, но не на сервере портала: ' +
-          (error && error.message ? error.message : 'ошибка сервера'), 'err');
-      } finally {
-        if (saveButton && saveButton.isConnected) {
-          saveButton.disabled = false;
-          saveButton.textContent = 'Сохранить ключ';
-        }
-      }
-    });
-    $('#syncRArrow')?.addEventListener('click', () => syncRArrowSocial(root));
-    if (rArrowConfig.serverId) {
-      if (rArrowConfig.serverId !== lastAutoRArrowSyncServer) {
-        lastAutoRArrowSyncServer = rArrowConfig.serverId;
-        syncRArrowSocial(root, true);
-      }
-    }
-  }
-}
-
-async function syncRArrowSocial(root, silent = false) {
-  if (!hasFullAccess()) return;
-  const serverId = root.querySelector('#rArrowServerId')?.value.trim() || '';
-  if (!/^[1-9]\d*$/.test(serverId)) {
-    if (!silent) toast('Server ID должен быть положительным целым числом.', 'err');
-    return;
-  }
-  const button = root.querySelector('#syncRArrow');
-  if (button) { button.disabled = true; button.textContent = 'Синхронизация...'; }
-  try {
-    const response = await requestRArrow('social', { server_id: serverId, per_page: '100' });
-    const payload = await response.json();
-    if (!response.ok) {
-      console.error('[r-arrow] Proxy/API returned HTTP ' + response.status + ':', payload && payload.error);
-      if (!silent) toast('Ошибка синхронизации r-arrow: ' + (payload && payload.error || 'HTTP ' + response.status), 'err');
-      return;
-    }
-    const leaders = [
-      payload,
-      payload && payload.data,
-      payload && payload.leaders,
-      payload && payload.results,
-      payload && payload.data && payload.data.leaders,
-      payload && payload.data && payload.data.results
-    ].find(Array.isArray);
-    if (!leaders) {
-      console.error('[r-arrow] Неожиданный формат ответа leaders/social:', payload);
-      if (!silent) toast('Не удалось прочитать список руководителей из ответа r-arrow.', 'err');
-      return;
-    }
-
-    const portalUsers = getAllApprovedUsers();
-    const usersByNick = new Map(portalUsers.map(user => [user.nick.trim().toLowerCase(), user]));
-    const revokedNicks = new Set((DB.get('revokedUsers', []) || [])
-      .filter(nick => typeof nick === 'string')
-      .map(nick => nick.trim().toLowerCase()));
-    const updatedUsers = new Set();
-    const discordUpdatedUsers = new Set();
-    const vkUpdatedUsers = new Set();
-    let failed = 0;
-    for (const leader of leaders) {
-      if (!leader || typeof leader !== 'object' ||
-          leader.active === false || leader.is_active === false || leader.disabled === true) continue;
-      const nickname = typeof leader.nickname === 'string' ? leader.nickname.trim().toLowerCase() : '';
-      if (!nickname || revokedNicks.has(nickname)) continue;
-      const user = usersByNick.get(nickname);
-      if (!user) continue;
-
-      const contacts = {};
-      if (leader.discord_id !== undefined && leader.discord_id !== null) {
-        contacts.discord_id = clip(String(leader.discord_id).trim(), 100);
-        contacts.discord = contacts.discord_id;
-      }
-      if (leader.vk_url !== undefined && leader.vk_url !== null) {
-        const vkUrl = normalizeVkUrl(leader.vk_url);
-        if (vkUrl) contacts.vk_url = vkUrl;
-        else if (String(leader.vk_url).trim()) {
-          console.warn('[r-arrow] Пропущена некорректная VK-ссылка для пользователя ' + user.nick);
-        }
-      }
-      const fractionValue = leader.fraction || leader.faction || leader.fraction_name || leader.faction_name;
-      const fraction = fractionValue && typeof fractionValue === 'object'
-        ? (fractionValue.name || fractionValue.title)
-        : fractionValue;
-      if (fraction !== undefined && fraction !== null) {
-        contacts.fraction = clip(String(fraction).trim(), 100);
-      }
-      const changedFields = Object.keys(contacts)
-        .filter(key => String(user[key] || '') !== String(contacts[key] || ''));
-      if (!changedFields.length) continue;
-      const latest = DB.get('accessRequests', []);
-      const target = latest.find(item => item && String(item.id) === String(user.id)) ||
-        latest.find(item => item && item.status === 'approved' &&
-          typeof item.nick === 'string' && portalNickKey(item.nick) === portalNickKey(user.nick));
-      if (!target) continue;
-      Object.assign(target, contacts);
-      if (await DB.set('accessRequests', latest) === false) { failed++; continue; }
-      const userId = String(user.id);
-      updatedUsers.add(userId);
-      if (changedFields.includes('discord_id')) discordUpdatedUsers.add(userId);
-      if (changedFields.includes('vk_url')) vkUpdatedUsers.add(userId);
-    }
-    if (updatedUsers.size && !(await syncApprovedUsersToRoleLists())) failed++;
-    if (root.isConnected && root.querySelector('#allUsersBody')) paintAllUsers(root);
-    const summary = 'Получено руководителей: ' + leaders.length +
-      '. Обновлены контакты у ' + updatedUsers.size + ' участников (Discord: ' +
-      discordUpdatedUsers.size + ', ВКонтакте: ' + vkUpdatedUsers.size + ')' +
-      (failed ? '; ошибок сохранения: ' + failed + '.' : '.');
-    if (failed) {
-      console.error('[r-arrow] ' + summary);
-      toast(summary + ' Проверьте доступность Firebase.', 'err');
-    } else if (!silent) {
-      toast(summary, 'ok');
-    }
-  } catch (e) {
-    console.error('[r-arrow] API is unavailable (possibly blocked by CORS); contacts can be entered manually with «Контакты».', e);
-    if (!silent) toast('Не удалось обратиться к r-arrow API (возможна блокировка CORS). Контакты можно внести вручную.', 'err');
-  } finally {
-    if (button && root.querySelector('#syncRArrow') === button) {
-      button.disabled = false;
-      button.textContent = 'Синхронизировать с r-arrow';
-    }
-  }
 }
 
 async function openRoleChangeModal(id) {
@@ -4980,7 +4798,6 @@ $('#burger').addEventListener('click', () => {
   $('#sidebar').classList.toggle('open');
   $('#burger').classList.toggle('open');
 });
-getRArrowConfig();
 CLOUD_SYNC = createCloudSync();
 initAuthScreen();
 CLOUD_SYNC.start();
