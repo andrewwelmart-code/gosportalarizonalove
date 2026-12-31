@@ -3021,6 +3021,23 @@ function rosterSectionForRole(role) {
   return null;
 }
 
+function rosterSectionFallbackRole(section) {
+  if (section === 'judges') return 'Судья';
+  if (section === 'insp') return 'Сотрудник отдела Insp';
+  if (section === 'admins') return 'След. ГОС';
+  return '';
+}
+
+function portalNickKey(nick) {
+  return String(nick || '').trim().toLowerCase();
+}
+
+function compareRosterNicks(a, b) {
+  const left = portalNickKey(a && a.nick);
+  const right = portalNickKey(b && b.nick);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 async function syncUserToRoleList(userObj, persist = true, previousNick = '') {
   if (!userObj || userObj.status !== 'approved' ||
       typeof userObj.nick !== 'string' || !userObj.nick.trim()) {
@@ -3046,6 +3063,8 @@ async function syncUserToRoleList(userObj, persist = true, previousNick = '') {
     [section, previousLists[section].filter(person =>
       !person || typeof person.nick !== 'string' || !targetNicks.has(person.nick.trim().toLowerCase()))]));
   const section = rosterSectionForRole(userObj.role);
+  const previousInSection = section ? previousLists[section].find(person =>
+    person && typeof person.nick === 'string' && targetNicks.has(person.nick.trim().toLowerCase())) : null;
 
   if (section) {
     const discord = userObj.discord_id || userObj.discord ||
@@ -3054,7 +3073,7 @@ async function syncUserToRoleList(userObj, persist = true, previousNick = '') {
       (previousCards.find(person => person.vk) || {}).vk || '';
     updatedLists[section].push({
       ...(previous || {}),
-      id: previous && previous.id !== undefined ? previous.id : nextId(section, persist),
+      id: previousInSection && previousInSection.id !== undefined ? previousInSection.id : nextId(section, persist),
       nick: userObj.nick,
       role: userObj.role,
       vk: clip(String(vk), 100),
@@ -3062,6 +3081,7 @@ async function syncUserToRoleList(userObj, persist = true, previousNick = '') {
       strikes: previousStrikes,
       warnings: previousWarnings
     });
+    updatedLists[section].sort(compareRosterNicks);
   }
 
   const changedSections = ROLE_ROSTER_SECTIONS.filter(key =>
@@ -3084,14 +3104,88 @@ async function syncUserToRoleList(userObj, persist = true, previousNick = '') {
 async function syncApprovedUsersToRoleLists(users = DB.get('accessRequests', [])) {
   const previousNextIds = JSON.stringify(DB.get('nextIds', { ...SEED.nextIds }));
   const changedSections = new Set();
-  const approved = Array.isArray(users) ? users.filter(user =>
-    user && user.status === 'approved' && !isRevokedUser(user.nick)) : [];
-  for (const user of approved) {
+  const requests = Array.isArray(users) ? users.slice() : [];
+  const approvedByNick = new Map();
+  for (const user of requests) {
+    if (!user || user.status !== 'approved' || typeof user.nick !== 'string' ||
+        !user.nick.trim() || isRevokedUser(user.nick)) continue;
+    const key = portalNickKey(user.nick);
+    const previous = approvedByNick.get(key);
+    if (!previous || (Number(user.time) || 0) >= (Number(previous.time) || 0)) {
+      approvedByNick.set(key, user);
+    }
+  }
+
+  // Обратная синхронизация: участники, добавленные напрямую в «Следящие»,
+  // «Судей» или «Инспекторов», получают одобренную запись в accessRequests,
+  // чтобы всегда отображаться во «Всём списке» и входить в портал.
+  let maxId = Math.max(Date.now(), ...requests.map(user => Number(user && user.id) || 0));
+  let requestsChanged = false;
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    for (const person of (DB.get(section, []) || [])) {
+      if (!person || typeof person.nick !== 'string' || !person.nick.trim() ||
+          isRevokedUser(person.nick)) continue;
+      const key = portalNickKey(person.nick);
+      const rosterVk = normalizeVkUrl(person.vk) || String(person.vk || '').trim();
+      const rosterDiscord = normalizeDiscordContact(person.discord) || String(person.discord || '').trim();
+      const rosterRole = ROLES.some(item => item.name === person.role)
+        ? person.role
+        : rosterSectionFallbackRole(section);
+      if (!rosterRole) continue;
+      const existing = approvedByNick.get(key);
+      if (existing) {
+        let enriched = false;
+        if (rosterVk && !(existing.vk_url || existing.vk)) {
+          existing.vk_url = rosterVk;
+          if (!existing.vk) existing.vk = rosterVk;
+          enriched = true;
+        }
+        if (rosterDiscord && !(existing.discord_id || existing.discord)) {
+          existing.discord_id = rosterDiscord;
+          if (!existing.discord) existing.discord = rosterDiscord;
+          enriched = true;
+        }
+        if (enriched) requestsChanged = true;
+        continue;
+      }
+      const known = requests
+        .filter(user => user && typeof user.nick === 'string' && portalNickKey(user.nick) === key)
+        .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0))[0];
+      if (known) {
+        known.nick = person.nick.trim();
+        known.status = 'approved';
+        known.role = rosterRole;
+        if (rosterVk) { known.vk = rosterVk; known.vk_url = rosterVk; }
+        if (rosterDiscord) { known.discord = rosterDiscord; known.discord_id = rosterDiscord; }
+        approvedByNick.set(key, known);
+        requestsChanged = true;
+      } else {
+        const created = {
+          id: ++maxId,
+          nick: person.nick.trim(),
+          role: rosterRole,
+          vk: rosterVk,
+          vk_url: rosterVk,
+          discord: rosterDiscord,
+          discord_id: rosterDiscord,
+          status: 'approved',
+          time: Number(person.time) || Date.now()
+        };
+        requests.push(created);
+        approvedByNick.set(key, created);
+        requestsChanged = true;
+      }
+    }
+  }
+  if (requestsChanged) writeLocalData('accessRequests', requests);
+
+  for (const user of approvedByNick.values()) {
     const result = await syncUserToRoleList(user, false);
     if (!result.ok) return false;
     result.sections.forEach(section => changedSections.add(section));
   }
   const writes = Array.from(changedSections, section => DB.set(section, DB.get(section, [])));
+  if (requestsChanged) writes.push(DB.set('accessRequests', requests));
   if (JSON.stringify(DB.get('nextIds', { ...SEED.nextIds })) !== previousNextIds) {
     writes.push(DB.set('nextIds', DB.get('nextIds', { ...SEED.nextIds })));
   }
@@ -3195,11 +3289,15 @@ function personModal(section, roleOptions, existing) {
     };
     const requests = DB.get('accessRequests', []) || [];
     const previousNick = existing ? String(existing.nick || '').trim() : '';
-    const linkedUser = requests.find(user =>
-      user && user.status === 'approved' &&
-      String(user.nick || '').trim().toLowerCase() === (previousNick || nick).toLowerCase()) ||
-      requests.find(user => user && user.status === 'approved' &&
-        String(user.nick || '').trim().toLowerCase() === nick.toLowerCase());
+    const findRequestByNick = (value, approvedOnly) => requests
+      .filter(user => user && typeof user.nick === 'string' &&
+        String(user.nick).trim().toLowerCase() === value &&
+        (!approvedOnly || user.status === 'approved'))
+      .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0))[0];
+    const linkedUser = findRequestByNick((previousNick || nick).toLowerCase(), true) ||
+      findRequestByNick(nick.toLowerCase(), true) ||
+      findRequestByNick((previousNick || nick).toLowerCase(), false) ||
+      findRequestByNick(nick.toLowerCase(), false);
     if (isPsCaAssistant() && linkedUser && role !== linkedUser.role) {
       return toast('ПС ЦА не может менять или снимать роль существующего пользователя.', 'err');
     }
@@ -3215,17 +3313,22 @@ function personModal(section, roleOptions, existing) {
     if (linkedUser) {
       linkedUser.nick = nick;
       linkedUser.role = role;
+      linkedUser.status = 'approved';
       linkedUser.vk = data.vk;
+      linkedUser.vk_url = normalizeVkUrl(data.vk) || '';
       linkedUser.discord = data.discord;
-      linkedUser.vk_url = normalizeVkUrl(data.vk) || linkedUser.vk_url || '';
-      linkedUser.discord_id = data.discord || linkedUser.discord_id || '';
+      linkedUser.discord_id = data.discord;
       if (await DB.set('accessRequests', requests) === false) return;
       const synced = await syncUserToRoleList(linkedUser, true, previousNick);
       if (!synced.ok) return toast('Данные пользователя сохранены, но списки ролей обновились не полностью.', 'err');
+      const linked = await syncApprovedUsersToRoleLists();
+      if (!linked) return toast('Запись сохранена, но не удалось синхронизировать её со «Всем списком».', 'err');
       logAction((existing ? 'Изменил' : 'Добавил') + ' запись сотрудника: ' + data.nick + ' (' + role + ')');
     } else {
       const synced = await syncUserToRoleList({ ...data, status: 'approved' }, true, previousNick);
       if (!synced.ok) return toast('Не удалось сохранить запись сотрудника в Firebase.', 'err');
+      const linked = await syncApprovedUsersToRoleLists();
+      if (!linked) return toast('Запись сохранена, но не удалось синхронизировать её со «Всем списком».', 'err');
       logAction((existing ? 'Изменил' : 'Добавил') + ' запись в список «' + STAFF_CONFIG[section].title + '»: ' + data.nick);
     }
     closeModal();
@@ -3739,11 +3842,70 @@ function isSeedAccountRecord(r) {
 }
 
 function getAllApprovedUsers() {
-  return (DB.get('accessRequests', []) || [])
-    .filter(r => r && typeof r === 'object' && r.status === 'approved' &&
-      typeof r.nick === 'string' && !isRevokedUser(r.nick))
-    .slice()
+  const byNick = new Map();
+  for (const record of (DB.get('accessRequests', []) || [])) {
+    if (!record || typeof record !== 'object' || record.status !== 'approved' ||
+        typeof record.nick !== 'string') continue;
+    const nick = record.nick.trim();
+    if (!nick || isRevokedUser(nick)) continue;
+    const key = portalNickKey(nick);
+    const existing = byNick.get(key);
+    if (existing && (Number(existing.time) || 0) >= (Number(record.time) || 0)) continue;
+    byNick.set(key, { ...record, nick });
+  }
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    for (const person of (DB.get(section, []) || [])) {
+      if (!person || typeof person !== 'object' || typeof person.nick !== 'string') continue;
+      const nick = person.nick.trim();
+      if (!nick || isRevokedUser(nick)) continue;
+      const key = portalNickKey(nick);
+      const rosterRole = ROLES.some(item => item.name === person.role)
+        ? person.role
+        : rosterSectionFallbackRole(section);
+      const rosterVk = normalizeVkUrl(person.vk) || String(person.vk || '').trim();
+      const rosterDiscord = normalizeDiscordContact(person.discord) || String(person.discord || '').trim();
+      const existing = byNick.get(key);
+      if (!existing) {
+        byNick.set(key, {
+          id: 'roster:' + section + ':' + (person.id !== undefined ? person.id : key),
+          nick,
+          role: rosterRole,
+          vk: rosterVk,
+          vk_url: rosterVk,
+          discord: rosterDiscord,
+          discord_id: rosterDiscord,
+          status: 'approved',
+          time: Number(person.time) || 0,
+          rosterSection: section
+        });
+        continue;
+      }
+      if (!existing.role && rosterRole) existing.role = rosterRole;
+      if (!(existing.vk_url || existing.vk) && rosterVk) {
+        existing.vk_url = rosterVk;
+        existing.vk = rosterVk;
+      }
+      if (!(existing.discord_id || existing.discord) && rosterDiscord) {
+        existing.discord_id = rosterDiscord;
+        existing.discord = rosterDiscord;
+      }
+    }
+  }
+  return Array.from(byNick.values())
     .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0));
+}
+
+async function findApprovedUserForAction(id) {
+  const findById = () => (DB.get('accessRequests', []) || [])
+    .find(x => x && String(x.id) === String(id) && x.status === 'approved');
+  const direct = findById();
+  if (direct) return direct;
+  const merged = getAllApprovedUsers().find(r => String(r.id) === String(id));
+  if (!merged) return null;
+  await syncApprovedUsersToRoleLists();
+  return findById() || (DB.get('accessRequests', []) || []).find(x =>
+    x && x.status === 'approved' && typeof x.nick === 'string' &&
+    portalNickKey(x.nick) === portalNickKey(merged.nick)) || null;
 }
 
 const R_ARROW_TOKEN_KEY = 'gosPortal_rArrowToken';
@@ -3886,9 +4048,9 @@ function normalizeDiscordContact(value) {
   return /^[A-Za-z0-9._-]{2,32}(?:#[0-9]{4})?$/.test(text) ? text : null;
 }
 
-function openUserContactsModal(id) {
+async function openUserContactsModal(id) {
   if (!hasFullAccess()) return;
-  const user = getAllApprovedUsers().find(r => String(r.id) === String(id));
+  const user = await findApprovedUserForAction(id);
   if (!user) return toast('Пользователь не найден', 'err');
   openModal(
     '<h3>Контакты пользователя</h3>' +
@@ -3910,8 +4072,10 @@ function openUserContactsModal(id) {
     const vkInput = $('#userVkUrl').value.trim();
     const vkUrl = normalizeVkUrl(vkInput);
     if (vkInput && !vkUrl) return toast('Укажите корректную HTTPS-ссылку vk.ru или vk.com.', 'err');
+    const discord = clip($('#userDiscordId').value.trim(), 100);
     const contacts = {
-      discord_id: clip($('#userDiscordId').value.trim(), 100),
+      discord_id: discord,
+      discord,
       vk_url: vkUrl,
       vk: vkUrl,
       fraction: clip($('#userFraction').value.trim(), 120)
@@ -4153,6 +4317,7 @@ async function syncRArrowSocial(root, silent = false) {
       const contacts = {};
       if (leader.discord_id !== undefined && leader.discord_id !== null) {
         contacts.discord_id = clip(String(leader.discord_id).trim(), 100);
+        contacts.discord = contacts.discord_id;
       }
       if (leader.vk_url !== undefined && leader.vk_url !== null) {
         const vkUrl = normalizeVkUrl(leader.vk_url);
@@ -4172,7 +4337,9 @@ async function syncRArrowSocial(root, silent = false) {
         .filter(key => String(user[key] || '') !== String(contacts[key] || ''));
       if (!changedFields.length) continue;
       const latest = DB.get('accessRequests', []);
-      const target = latest.find(item => item && String(item.id) === String(user.id));
+      const target = latest.find(item => item && String(item.id) === String(user.id)) ||
+        latest.find(item => item && item.status === 'approved' &&
+          typeof item.nick === 'string' && portalNickKey(item.nick) === portalNickKey(user.nick));
       if (!target) continue;
       Object.assign(target, contacts);
       if (await DB.set('accessRequests', latest) === false) { failed++; continue; }
@@ -4204,13 +4371,12 @@ async function syncRArrowSocial(root, silent = false) {
   }
 }
 
-function openRoleChangeModal(id) {
+async function openRoleChangeModal(id) {
   if (!hasFullAccess()) return;
   if (isPsCaAssistant()) {
     return toast('ПС ЦА не может менять или снимать роль существующего пользователя.', 'err');
   }
-  const reqs = DB.get('accessRequests', []);
-  const user = reqs.find(x => x && String(x.id) === String(id) && x.status === 'approved');
+  const user = await findApprovedUserForAction(id);
   if (!user) return toast('Пользователь не найден', 'err');
   if (isSeedAccountRecord(user)) return toast('Роль защищённого аккаунта изменить нельзя', 'err');
   if (state.user && state.user.nick.toLowerCase() === user.nick.toLowerCase()) {
@@ -4258,8 +4424,7 @@ async function revokeUserAccess(id) {
   if (!canRevokeOrDeleteUsers()) {
     return toast('У вас нет прав для отзыва доступа.', 'err');
   }
-  const reqs = DB.get('accessRequests', []);
-  const user = reqs.find(x => x && String(x.id) === String(id) && x.status === 'approved');
+  const user = await findApprovedUserForAction(id);
   if (!user) return toast('Пользователь не найден', 'err');
   if (isSeedAccountRecord(user)) return toast('Доступ защищённого аккаунта отозвать нельзя', 'err');
   if (state.user && state.user.nick.trim().toLowerCase() === user.nick.trim().toLowerCase()) {
@@ -4681,6 +4846,7 @@ function createCloudSync() {
     const requestStartedAt = Date.now();
     let changed = false;
     let accessRequestsChanged = false;
+    let rosterChanged = false;
     let orgQuestionCategoriesMissing = false;
     let lawsuitCategoriesMissing = false;
     try {
@@ -4727,6 +4893,9 @@ function createCloudSync() {
         if (key === 'accessRequests' && (localRaw !== serialized || known !== serialized)) {
           accessRequestsChanged = true;
         }
+        if (ROLE_ROSTER_SECTIONS.includes(key) && (localRaw !== serialized || known !== serialized)) {
+          rosterChanged = true;
+        }
         if (localRaw !== serialized) writeLocalData(key, normalized.value);
         if (known !== serialized) changed = true;
         lastSeenJson[key] = serialized;
@@ -4755,7 +4924,7 @@ function createCloudSync() {
         if (!revokedPrune.saved) {
           console.error('[Portal API] Не удалось удалить заблокированные аккаунты из списков.');
         }
-        if (!roleListsInitialized || accessRequestsChanged) {
+        if (!roleListsInitialized || accessRequestsChanged || rosterChanged) {
           const synced = await syncApprovedUsersToRoleLists();
           if (synced) roleListsInitialized = true;
           else console.error('[Portal API] Не удалось синхронизировать списки должностей.');

@@ -724,48 +724,206 @@ function roleRosterSection(role) {
   return null;
 }
 
-function buildRoleRosters(data) {
-  const rosters = { judges: [], insp: [], admins: [] };
-  const approvedByNick = new Map();
-  for (const account of asArray(data.accessRequests)) {
-    if (!account || account.status !== 'approved' ||
-        typeof account.nick !== 'string' || !account.nick.trim() ||
-        !ROLES.includes(account.role) || isRevoked(data, account.nick)) continue;
-    const key = account.nick.trim().toLowerCase();
-    const previous = approvedByNick.get(key);
-    if (!previous || (Number(account.time) || 0) >= (Number(previous.time) || 0)) {
-      approvedByNick.set(key, account);
+function rosterSectionFallbackRole(section) {
+  if (section === 'judges') return 'Судья';
+  if (section === 'insp') return 'Сотрудник отдела Insp';
+  if (section === 'admins') return 'След. ГОС';
+  return '';
+}
+
+function rosterContact(value, maximum) {
+  return typeof value === 'string' ? stripHtml(value).trim().slice(0, maximum) : '';
+}
+
+function rosterCounter(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.min(3, Math.max(0, Math.floor(number))) : 0;
+}
+
+function sameJson(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+// Приводит accessRequests, judges, insp и admins к единому состоянию:
+// - участники списков должностей без одобренной заявки получают запись в accessRequests;
+// - одобренные пользователи с валидной ролью всегда присутствуют в своём списке должностей
+//   и отсутствуют в остальных (дубликаты по нику объединяются);
+// - контакты из списка должностей переносятся в заявку, если там они не заполнены;
+// - заблокированные пользователи удаляются из одобренных заявок и списков должностей.
+// Изменения сохраняются в Firebase только для реально изменившихся разделов.
+async function reconcileRoleLists(data) {
+  if (!isPlainObject(data)) return data;
+  const originalRequests = asArray(data.accessRequests);
+  const originalRosters = {};
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    originalRosters[section] = asArray(data[section]);
+  }
+
+  const requests = originalRequests
+    .filter(item => !(item && item.status === 'approved' && typeof item.nick === 'string' &&
+      isRevoked(data, item.nick)))
+    .map(item => (isPlainObject(item) ? { ...item } : item));
+  const rosters = {};
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    rosters[section] = originalRosters[section]
+      .filter(person => !(person && typeof person.nick === 'string' && isRevoked(data, person.nick)))
+      .map(person => (isPlainObject(person) ? { ...person } : person));
+  }
+
+  let generatedId = Date.now();
+  for (const item of requests) {
+    const id = Number(item && item.id);
+    if (Number.isFinite(id) && id >= generatedId) generatedId = id + 1;
+  }
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    for (const person of rosters[section]) {
+      const id = Number(person && person.id);
+      if (Number.isFinite(id) && id >= generatedId) generatedId = id + 1;
     }
   }
-  let generatedId = Date.now();
+
+  const approvedByNick = new Map();
+  const approvedRequests = requests
+    .filter(item => item && item.status === 'approved' &&
+      typeof item.nick === 'string' && item.nick.trim() && !isRevoked(data, item.nick))
+    .sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+  for (const account of approvedRequests) {
+    approvedByNick.set(account.nick.trim().toLowerCase(), account);
+  }
+
+  let requestsChanged = false;
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    for (const person of rosters[section]) {
+      if (!person || typeof person.nick !== 'string' || !person.nick.trim()) continue;
+      const nick = person.nick.trim();
+      if (isRevoked(data, nick)) continue;
+      const key = nick.toLowerCase();
+      const rosterVk = rosterContact(person.vk, 300);
+      const rosterDiscord = rosterContact(person.discord, 100);
+      const rosterRole = ROLES.includes(person.role) ? person.role : rosterSectionFallbackRole(section);
+      if (!rosterRole) continue;
+      const account = approvedByNick.get(key);
+      if (account) {
+        let enriched = false;
+        const vk = rosterContact(account.vk_url || account.vk, 300);
+        const discord = rosterContact(account.discord_id || account.discord, 100);
+        if (!vk && rosterVk) {
+          account.vk = rosterVk;
+          account.vk_url = rosterVk;
+          enriched = true;
+        }
+        if (!discord && rosterDiscord) {
+          account.discord = rosterDiscord;
+          account.discord_id = rosterDiscord;
+          enriched = true;
+        }
+        if (enriched) requestsChanged = true;
+        continue;
+      }
+      const existing = requests
+        .filter(item => item && typeof item.nick === 'string' &&
+          item.nick.trim().toLowerCase() === key)
+        .sort((a, b) => (Number(b.time) || 0) - (Number(a.time) || 0))[0];
+      if (existing) {
+        existing.nick = nick;
+        existing.status = 'approved';
+        existing.role = rosterRole;
+        if (rosterVk) {
+          existing.vk = rosterVk;
+          existing.vk_url = rosterVk;
+        }
+        if (rosterDiscord) {
+          existing.discord = rosterDiscord;
+          existing.discord_id = rosterDiscord;
+        }
+        approvedByNick.set(key, existing);
+        requestsChanged = true;
+      } else {
+        const created = {
+          id: generatedId++,
+          nick,
+          role: rosterRole,
+          vk: rosterVk,
+          vk_url: rosterVk,
+          discord: rosterDiscord,
+          discord_id: rosterDiscord,
+          status: 'approved',
+          time: Number(person.time) || Date.now()
+        };
+        requests.push(created);
+        approvedByNick.set(key, created);
+        requestsChanged = true;
+      }
+    }
+  }
+
+  const previousByNick = new Map();
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    for (const person of rosters[section]) {
+      if (!person || typeof person.nick !== 'string') continue;
+      const key = person.nick.trim().toLowerCase();
+      if (!key) continue;
+      const existing = previousByNick.get(key);
+      if (!existing || (!existing.vk && !existing.discord && (person.vk || person.discord))) {
+        previousByNick.set(key, person);
+      }
+    }
+  }
+  const rebuilt = { judges: [], insp: [], admins: [] };
+  const usedIds = { judges: new Set(), insp: new Set(), admins: new Set() };
   for (const account of approvedByNick.values()) {
     const section = roleRosterSection(account.role);
     if (!section) continue;
-    rosters[section].push({
-      id: account.id !== undefined && account.id !== null ? account.id : generatedId++,
+    const key = account.nick.trim().toLowerCase();
+    const previousInSection = rosters[section].find(person =>
+      person && typeof person.nick === 'string' && person.nick.trim().toLowerCase() === key);
+    const previous = previousInSection || previousByNick.get(key) || null;
+    const vk = rosterContact(account.vk_url || account.vk, 100) ||
+      rosterContact(previous && previous.vk, 100);
+    const discord = rosterContact(account.discord_id || account.discord, 100) ||
+      rosterContact(previous && previous.discord, 100);
+    const previousId = previousInSection && previousInSection.id !== undefined
+      ? previousInSection.id
+      : (previous && previous.id !== undefined ? previous.id : null);
+    let id = previousId;
+    if (id === null || id === undefined || usedIds[section].has(String(id))) {
+      id = generatedId++;
+    }
+    usedIds[section].add(String(id));
+    rebuilt[section].push({
+      ...(previous || {}),
+      id,
       nick: account.nick.trim(),
       role: account.role,
-      vk: String(account.vk_url || account.vk || '').slice(0, 300),
-      discord: String(account.discord_id || account.discord || '').slice(0, 100),
-      strikes: 0,
-      warnings: 0
+      vk,
+      discord,
+      strikes: rosterCounter(previous && previous.strikes),
+      warnings: rosterCounter(previous && previous.warnings)
     });
   }
-  return rosters;
-}
-
-async function fillEmptyRoleLists(data) {
-  if (!isPlainObject(data)) return data;
-  const rosters = buildRoleRosters(data);
   for (const section of ROLE_ROSTER_SECTIONS) {
-    if (asArray(data[section]).length > 0) continue;
-    const roster = rosters[section];
-    if (!roster.length) continue;
-    data[section] = roster;
+    rebuilt[section].sort((a, b) => {
+      const left = String(a && a.nick || '').trim().toLowerCase();
+      const right = String(b && b.nick || '').trim().toLowerCase();
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+  }
+
+  const updates = [];
+  if (requestsChanged || !sameJson(originalRequests, requests)) {
+    updates.push(['accessRequests', requests]);
+  }
+  for (const section of ROLE_ROSTER_SECTIONS) {
+    if (!sameJson(originalRosters[section], rebuilt[section])) {
+      updates.push([section, rebuilt[section]]);
+    }
+  }
+  for (const [key, value] of updates) {
+    data[key] = value;
     try {
-      await writePortalKey(section, roster);
+      await writePortalKey(key, value);
     } catch (error) {
-      console.error('[Portal API] Failed to persist role list ' + section + ':', error && error.message);
+      console.error('[Portal API] Failed to persist role list ' + key + ':', error && error.message);
     }
   }
   return data;
@@ -898,7 +1056,7 @@ async function handleSync(req) {
       throw fail(401, 'Session is no longer valid.');
     }
     if (request.status === 'approved' && ROLES.includes(request.role)) {
-      await fillEmptyRoleLists(data);
+      await reconcileRoleLists(data);
       const active = tokenUser(request.nick, request.role, false, {
         id: request.id,
         vk: request.vk_url || request.vk || '',
@@ -920,7 +1078,7 @@ async function handleSync(req) {
   }
 
   if (claims.type === 'founder' || claims.founder === true || claims.isFounder === true) {
-    await fillEmptyRoleLists(data);
+    await reconcileRoleLists(data);
     return {
       ok: true,
       user: { nick: 'Samuel_Sung', role: 'Куратор ГОС', isFounder: true, status: 'approved' },
@@ -933,7 +1091,7 @@ async function handleSync(req) {
       !ROLES.includes(account.role)) {
     throw fail(401, 'Session is no longer valid.');
   }
-  await fillEmptyRoleLists(data);
+  await reconcileRoleLists(data);
   return {
     ok: true,
     user: { nick: account.nick, role: account.role, status: 'approved' },
