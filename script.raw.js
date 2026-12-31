@@ -57,6 +57,10 @@ const ROLES = [
 
 const FULL_ACCESS = ROLES.filter(r => r.full).map(r => r.name);
 const REGISTRATION_ROLES = ROLES.map(r => r.name);
+// Защищённые служебные аккаунты: их нельзя удалить или сменить им роль через «Весь список».
+const SEED_ACCOUNTS = [
+  { nick: 'Samuel_Sung', role: 'Куратор ГОС' }
+];
 const GOVERNANCE_ROLES = ['Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp'];
 const CHECK_REPORT_ROLES = [...FULL_ACCESS, 'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp'];
 
@@ -3837,7 +3841,9 @@ function roleGroupInfo(role) {
 
 function isSeedAccountRecord(r) {
   return Boolean(r && typeof r.nick === 'string' &&
-    SEED_ACCOUNTS.some(acc => acc.nick.toLowerCase() === r.nick.toLowerCase()));
+    Array.isArray(SEED_ACCOUNTS) &&
+    SEED_ACCOUNTS.some(acc => acc && typeof acc.nick === 'string' &&
+      acc.nick.toLowerCase() === r.nick.toLowerCase()));
 }
 
 function getAllApprovedUsers() {
