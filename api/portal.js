@@ -27,17 +27,24 @@ const INSP_ROLES = new Set([
   'Губернатор', 'Вице-губернатор', 'Глава Insp', 'Зам. Главы Insp',
   'Сотрудник отдела Insp'
 ]);
+const CHECK_REPORT_ROLES = new Set([...FULL_ACCESS_ROLES, ...INSP_ROLES]);
+const PERMISSION_KEYS = [
+  'can_write', 'can_edit_lists', 'can_add_delete',
+  'can_manage_reports', 'can_approve_access', 'can_manage_roles'
+];
 const ROLE_ROSTER_SECTIONS = ['judges', 'insp', 'admins'];
+const OBJECT_KEYS = new Set(['rolePermissions', 'userPermissions']);
 const ARRAY_KEYS = new Set([
   'accessRequests', 'helpRequests', 'passwordResetCodes', 'lawsuits', 'checks',
   'checkReports', 'orgQuestions', 'orgQuestionCategories', 'lawsuitCategories',
   'judges', 'insp', 'admins', 'chatTickets', 'strikeTasks', 'revokedUsers', 'logs'
 ]);
 const CLOUD_KEYS = new Set([
-  ...ARRAY_KEYS, 'announcements', 'nextIds'
+  ...ARRAY_KEYS, 'announcements', 'nextIds', ...OBJECT_KEYS
 ]);
 const PRIVILEGED_KEYS = new Set([
-  'accessRequests', 'passwordResetCodes', 'admins', 'judges', 'insp', 'revokedUsers'
+  'accessRequests', 'passwordResetCodes', 'admins', 'judges', 'insp', 'revokedUsers',
+  'rolePermissions', 'userPermissions'
 ]);
 const SECRET_FIELDS = new Set([
   'password', 'passwordhash', 'passwordsalt', 'recoverycode', 'recovery_code',
@@ -330,18 +337,59 @@ async function firebaseRequest(path, options = {}) {
   }
 }
 
+// Firebase Realtime Database запрещает символы . $ # [ ] / в ключах объектов.
+// Названия должностей могут содержать точку («След. ГОС»), поэтому ключи rolePermissions
+// кодируются только на этапе записи в Firebase и декодируются при чтении/синхронизации.
+function encodeRolePermissionStorageKey(role) {
+  return String(role)
+    .replace(/%/g, '%25')
+    .replace(/[.$#\[\]\/\u0000-\u001f\u007f]/g, ch =>
+      '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+}
+
+function decodeRolePermissionStorageKey(key) {
+  return String(key).replace(/%([0-9A-Fa-f]{2})/g, (_, hex) =>
+    String.fromCharCode(parseInt(hex, 16)));
+}
+
+function encodeRolePermissionsForStorage(value) {
+  if (!isPlainObject(value)) return value;
+  const encoded = {};
+  for (const [role, flags] of Object.entries(value)) {
+    if (!ROLES.includes(role)) continue;
+    encoded[encodeRolePermissionStorageKey(role)] = flags;
+  }
+  return encoded;
+}
+
+function decodeRolePermissionsFromStorage(value) {
+  if (!isPlainObject(value)) return value;
+  const decoded = {};
+  for (const [key, flags] of Object.entries(value)) {
+    const role = decodeRolePermissionStorageKey(key);
+    if (ROLES.includes(role)) decoded[role] = flags;
+  }
+  return decoded;
+}
+
 async function readPortalData() {
   const value = await firebaseRequest('.json');
   if (value === null) return {};
   if (!isPlainObject(value)) throw fail(502, 'Portal data has an invalid format.');
+  if (value.rolePermissions !== undefined) {
+    value.rolePermissions = decodeRolePermissionsFromStorage(value.rolePermissions);
+  }
   return value;
 }
 
 async function writePortalKey(key, value) {
+  const storedValue = key === 'rolePermissions'
+    ? encodeRolePermissionsForStorage(value)
+    : value;
   await firebaseRequest(encodeURIComponent(key) + '.json', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(value)
+    body: JSON.stringify(storedValue)
   });
 }
 
@@ -715,6 +763,182 @@ function mergeResetCodes(value, current) {
 function allowPrivilegedWrite(key, claims) {
   if (PRIVILEGED_KEYS.has(key) && !FULL_ACCESS_ROLES.has(claims.role)) {
     throw fail(403, 'Full access is required to save this section.');
+  }
+}
+
+function defaultPermissionsForRole(role) {
+  const full = FULL_ACCESS_ROLES.has(role);
+  return {
+    can_write: ROLES.includes(role),
+    can_edit_lists: full,
+    can_add_delete: full,
+    can_manage_reports: full || CHECK_REPORT_ROLES.has(role),
+    can_approve_access: full,
+    can_manage_roles: full
+  };
+}
+
+function normalizeNickKey(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function permissionFlags(value) {
+  const result = {};
+  if (!isPlainObject(value)) return result;
+  for (const key of PERMISSION_KEYS) {
+    if (typeof value[key] === 'boolean') result[key] = value[key];
+  }
+  return result;
+}
+
+// Серверная копия клиентской hasPermission: FULL_ACCESS/Основатель/Samuel_Sung — всегда true,
+// затем индивидуальные права пользователя, затем права его роли.
+function hasPermission(user, permKey, data) {
+  if (!user || !PERMISSION_KEYS.includes(permKey)) return false;
+  const nickKey = normalizeNickKey(user.nick);
+  const role = typeof user.role === 'string' ? user.role : '';
+  if (user.founder === true || user.isFounder === true || nickKey === 'samuel_sung' ||
+      FULL_ACCESS_ROLES.has(role)) return true;
+  const userPermissions = isPlainObject(data && data.userPermissions) ? data.userPermissions : {};
+  const personal = isPlainObject(userPermissions[nickKey]) ? userPermissions[nickKey] : null;
+  if (personal && typeof personal[permKey] === 'boolean') return personal[permKey];
+  const rolePermissions = isPlainObject(data && data.rolePermissions) ? data.rolePermissions : {};
+  const roleEntry = isPlainObject(rolePermissions[role]) ? rolePermissions[role] : null;
+  if (roleEntry && typeof roleEntry[permKey] === 'boolean') return roleEntry[permKey];
+  return Boolean(defaultPermissionsForRole(role)[permKey]);
+}
+
+function permissionActor(claims, account) {
+  return {
+    nick: (account && account.nick) || (claims && claims.nick) || '',
+    role: (account && account.role) || (claims && claims.role) || '',
+    founder: Boolean(claims && (claims.type === 'founder' || claims.founder === true || claims.isFounder === true)),
+    isFounder: Boolean(claims && claims.isFounder === true)
+  };
+}
+
+function validateRolePermissions(value) {
+  if (!isPlainObject(value)) throw fail(400, 'rolePermissions must be an object.');
+  const clean = {};
+  for (const [role, flags] of Object.entries(value)) {
+    if (!ROLES.includes(role)) continue;
+    if (!isPlainObject(flags)) throw fail(400, 'Invalid role permissions.');
+    const normalized = permissionFlags(flags);
+    if (Object.keys(normalized).length) clean[role] = normalized;
+  }
+  return clean;
+}
+
+function validateUserPermissions(value) {
+  if (!isPlainObject(value)) throw fail(400, 'userPermissions must be an object.');
+  const clean = {};
+  for (const [rawNick, flags] of Object.entries(value)) {
+    const key = normalizeNickKey(rawNick);
+    if (!/^[a-z0-9_]{2,64}$/.test(key) || ['__proto__', 'constructor', 'prototype'].includes(key)) continue;
+    if (!isPlainObject(flags)) throw fail(400, 'Invalid user permissions.');
+    const normalized = permissionFlags(flags);
+    if (Object.keys(normalized).length) clean[key] = normalized;
+  }
+  return clean;
+}
+
+function listItemIdentity(item, index) {
+  if (item && item.id !== undefined && item.id !== null) return 'id:' + String(item.id);
+  if (item && typeof item.nick === 'string' && item.nick.trim()) {
+    return 'nick:' + item.nick.trim().toLowerCase();
+  }
+  return 'idx:' + index;
+}
+
+function listIdentitySet(list) {
+  return new Set(asArray(list).map((item, index) => listItemIdentity(item, index)));
+}
+
+function sameIdentitySet(left, right) {
+  if (left.size !== right.size) return false;
+  for (const value of left) if (!right.has(value)) return false;
+  return true;
+}
+
+function hasAnyWritePermission(actor, data) {
+  return PERMISSION_KEYS.some(key => hasPermission(actor, key, data));
+}
+
+function validateNextIds(value, current) {
+  if (!isPlainObject(value)) throw fail(400, 'nextIds must be an object.');
+  const previous = isPlainObject(current) ? current : {};
+  const clean = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (!/^[A-Za-z0-9_]{1,40}$/.test(key)) continue;
+    const number = Number(raw);
+    if (!Number.isFinite(number) || number < 0) continue;
+    const oldNumber = Number(previous[key]);
+    const next = Math.floor(number);
+    clean[key] = Number.isFinite(oldNumber) && oldNumber >= 0
+      ? Math.max(next, Math.ceil(oldNumber))
+      : next;
+  }
+  return clean;
+}
+
+function isAppendOnlyOwnLogs(current, value, actor) {
+  const previous = asArray(current);
+  const incoming = asArray(value);
+  if (incoming.length < previous.length) return false;
+  const counts = new Map();
+  for (const entry of incoming) {
+    const key = JSON.stringify(entry);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  for (const entry of previous) {
+    const key = JSON.stringify(entry);
+    const count = counts.get(key) || 0;
+    if (!count) return false;
+    if (count === 1) counts.delete(key);
+    else counts.set(key, count - 1);
+  }
+  const actorKey = normalizeNickKey(actor.nick);
+  for (const key of counts.keys()) {
+    const entry = JSON.parse(key);
+    if (!entry || normalizeNickKey(entry.nick) !== actorKey) return false;
+  }
+  return true;
+}
+
+// Проверка сохранения accessRequests без права can_approve_access:
+// нельзя одобрять/отклонять заявки, но можно править контакты/роли (can_edit_lists)
+// и добавлять/удалять записи (can_add_delete), например при работе со списками.
+function assertAccessRequestsSaveAllowed(data, nextValue, actor, canApprove) {
+  if (canApprove) return;
+  const oldList = asArray(data.accessRequests);
+  const newList = asArray(nextValue);
+  const oldById = new Map(oldList.map(item => [String(item && item.id), item]));
+  const newById = new Map(newList.map(item => [String(item && item.id), item]));
+  const canEdit = hasPermission(actor, 'can_edit_lists', data);
+  const canAddDelete = hasPermission(actor, 'can_add_delete', data);
+  // Любая смена статуса существующей заявки — это одобрение/отклонение.
+  for (const item of newList) {
+    const old = oldById.get(String(item && item.id));
+    if (old && old.status !== item.status) {
+      throw fail(403, 'Access approval permission is required to change request status.');
+    }
+  }
+  const added = newList.filter(item => !oldById.has(String(item && item.id)));
+  const removed = oldList.filter(item => !newById.has(String(item && item.id)));
+  for (const item of added) {
+    if (!item || item.status !== 'approved' || !canAddDelete) {
+      throw fail(403, 'Access approval permission is required to add this request.');
+    }
+  }
+  if (removed.length && !canAddDelete) {
+    throw fail(403, 'Add/delete permission is required to remove access requests.');
+  }
+  const updated = newList.some(item => {
+    const old = oldById.get(String(item && item.id));
+    return old && !sameJson(old, item);
+  });
+  if (updated && !canEdit) {
+    throw fail(403, 'Edit lists permission is required to update existing access requests.');
   }
 }
 
@@ -1118,30 +1342,102 @@ async function handleSave(req, body) {
   if (claims.type === 'pending' || (claims.type !== 'founder' && account.status !== 'approved')) {
     throw fail(403, 'Approved account is required.');
   }
-  // Жесткая серверная проверка RBAC: не доверяем client-sent данным
-  if (key === 'accessRequests') {
-    // Проверяем, что пользователь имеет право изменять accessRequests
-    // Только founder и full-access роли
-    if (claims.type !== 'founder') throw fail(403, 'Full access is required to save access requests.');
+  // Жесткая серверная проверка RBAC по гранулярным правам (rolePermissions/userPermissions).
+  const actor = permissionActor(claims, account);
+  const canManageRoles = hasPermission(actor, 'can_manage_roles', data);
+  if (key === 'rolePermissions') {
+    if (!canManageRoles) throw fail(403, 'Permission can_manage_roles is required.');
+    value = validateRolePermissions(value);
+  } else if (key === 'userPermissions') {
+    if (!canManageRoles) throw fail(403, 'Permission can_manage_roles is required.');
+    value = validateUserPermissions(value);
+  } else if (key === 'accessRequests') {
     // Сервер автоматически подставляет сохранённые passwordHash/passwordSalt
     // для существующих записей, чтобы модераторы не знали пароли игроков
     value = validateAccessRequests(value, data.accessRequests);
+    assertAccessRequestsSaveAllowed(
+      data, value, actor, hasPermission(actor, 'can_approve_access', data)
+    );
   } else if (key === 'passwordResetCodes') {
+    if (!canManageRoles) throw fail(403, 'Permission can_manage_roles is required.');
     value = mergeResetCodes(value, data.passwordResetCodes);
-  } else if (ARRAY_KEYS.has(key)) {
-    // Для остальных массивов также проверяем права
-    if (!FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required to save this section.');
-    value = asArray(value);
-  } else if (key === 'announcements' && typeof value !== 'string') {
-    throw fail(400, 'Announcement must be text.');
-  } else if (key === 'nextIds') {
-    // Safely coerce idCounters to object, ignore invalid values
-    if (value !== null && value !== undefined && typeof value !== 'object') {
-      value = {};
+  } else if (ROLE_ROSTER_SECTIONS.includes(key)) {
+    const canEdit = hasPermission(actor, 'can_edit_lists', data);
+    const canAddDelete = hasPermission(actor, 'can_add_delete', data);
+    if (!canEdit && !canAddDelete) {
+      throw fail(403, 'Permission can_edit_lists or can_add_delete is required.');
     }
+    const oldList = asArray(data[key]);
+    const newList = asArray(value);
+    const changedStructure = !sameIdentitySet(listIdentitySet(oldList), listIdentitySet(newList));
+    if (changedStructure ? !canAddDelete : !canEdit) {
+      throw fail(403, changedStructure
+        ? 'Permission can_add_delete is required to add or remove list entries.'
+        : 'Permission can_edit_lists is required to edit existing list entries.');
+    }
+    // Даже при добавлении/удалении записей изменение уже существующих строк
+    // требует отдельного права can_edit_lists.
+    if (changedStructure && !canEdit) {
+      const oldById = new Map(oldList.map(item => [listItemIdentity(item, -1), item]));
+      const editedExisting = newList.some(item => {
+        const identity = listItemIdentity(item, -1);
+        return oldById.has(identity) && !sameJson(oldById.get(identity), item);
+      });
+      if (editedExisting) {
+        throw fail(403, 'Permission can_edit_lists is required to edit existing list entries.');
+      }
+    }
+    value = newList;
+  } else if (key === 'checkReports') {
+    if (!hasPermission(actor, 'can_manage_reports', data)) {
+      throw fail(403, 'Permission can_manage_reports is required.');
+    }
+    value = asArray(value);
+  } else if (key === 'chatTickets') {
+    if (!hasPermission(actor, 'can_write', data)) {
+      throw fail(403, 'Permission can_write is required.');
+    }
+    value = asArray(value);
+  } else if (key === 'strikeTasks') {
+    if (!hasPermission(actor, 'can_write', data) && !hasPermission(actor, 'can_manage_reports', data)) {
+      throw fail(403, 'Permission can_write or can_manage_reports is required.');
+    }
+    value = asArray(value);
+  } else if (key === 'revokedUsers') {
+    const canAddDelete = hasPermission(actor, 'can_add_delete', data);
+    if (!canAddDelete) {
+      // can_approve_access позволяет только снять блокировку при одобрении заявки,
+      // но не добавлять новых заблокированных пользователей.
+      const previous = asArray(data.revokedUsers);
+      const incoming = asArray(value);
+      const previousKeys = new Set(previous.map(item => JSON.stringify(item)));
+      const onlyRemovals = hasPermission(actor, 'can_approve_access', data) &&
+        incoming.length <= previous.length &&
+        incoming.every(item => previousKeys.has(JSON.stringify(item)));
+      if (!onlyRemovals) throw fail(403, 'Permission can_add_delete is required.');
+    }
+    value = asArray(value);
+  } else if (key === 'logs') {
+    if (!canManageRoles && !isAppendOnlyOwnLogs(data.logs, value, actor)) {
+      throw fail(403, 'Permission can_manage_roles is required to modify action logs.');
+    }
+    value = asArray(value);
+  } else if (key === 'nextIds') {
+    if (!hasAnyWritePermission(actor, data)) {
+      throw fail(403, 'No portal write permissions.');
+    }
+    value = validateNextIds(value, data.nextIds);
+  } else if (key === 'announcements') {
+    if (!hasPermission(actor, 'can_write', data)) {
+      throw fail(403, 'Permission can_write is required.');
+    }
+    if (typeof value !== 'string') throw fail(400, 'Announcement must be text.');
+  } else if (ARRAY_KEYS.has(key)) {
+    // Справочники, график, вопросы и обращения модерации — через can_manage_roles/full access.
+    if (!canManageRoles) throw fail(403, 'Permission can_manage_roles is required.');
+    value = asArray(value);
   } else {
-    // Обычные секции: проверяем full access (или founder)
-    if (claims.type !== 'founder' && !FULL_ACCESS_ROLES.has(claims.role)) throw fail(403, 'Full access is required to save this section.');
+    if (!canManageRoles) throw fail(403, 'Permission can_manage_roles is required.');
   }
   await writePortalKey(key, value);
   return { ok: true };

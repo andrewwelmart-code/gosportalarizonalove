@@ -57,6 +57,29 @@ const ROLES = [
 
 const FULL_ACCESS = ROLES.filter(r => r.full).map(r => r.name);
 const REGISTRATION_ROLES = ROLES.map(r => r.name);
+const PERMISSION_KEYS = [
+  'can_write', 'can_edit_lists', 'can_add_delete',
+  'can_manage_reports', 'can_approve_access', 'can_manage_roles'
+];
+const PERMISSION_DEFINITIONS = [
+  { key: 'can_write', label: 'Писать в чат / новости / комментарии' },
+  { key: 'can_edit_lists', label: 'Редактировать списки (Админы, Судьи, Insp, Весь список)' },
+  { key: 'can_add_delete', label: 'Добавлять и удалять записи в списках' },
+  { key: 'can_manage_reports', label: 'Проверять и закрывать отчёты / заявки' },
+  { key: 'can_approve_access', label: 'Одобрять и отклонять заявки на доступ' },
+  { key: 'can_manage_roles', label: 'Управлять ролями и правами (полный доступ)' }
+];
+function defaultPermissionsForRole(role) {
+  const full = FULL_ACCESS.includes(role);
+  return {
+    can_write: ROLES.some(r => r.name === role),
+    can_edit_lists: full,
+    can_add_delete: full,
+    can_manage_reports: full || CHECK_REPORT_ROLES.includes(role),
+    can_approve_access: full,
+    can_manage_roles: full
+  };
+}
 // Защищённые служебные аккаунты: их нельзя удалить или сменить им роль через «Весь список».
 const SEED_ACCOUNTS = [
   { nick: 'Samuel_Sung', role: 'Куратор ГОС' }
@@ -78,13 +101,14 @@ const SECTION_ACCESS = {
   strikeTasks: { title: 'Запрос задания на снятие выговора / предупреждения', roles: [...FULL_ACCESS, ...GOVERNANCE_ROLES, 'Судья'], edit: true },
   allUsers:    { title: 'Весь список',          roles: ROLES.map(r => r.name),                                 edit: true },
   helpDesk:    { title: 'Помощь модерации',     roles: FULL_ACCESS,                                            edit: true },
-  logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false }
+  logs:        { title: 'Логи действий',         roles: FULL_ACCESS,                                            edit: false },
+  settings:    { title: 'Настройки',             roles: FULL_ACCESS,                                            edit: true }
 };
 
 const SIDEBAR_SECTION_ORDER = [
   'lawsuits', 'checks', 'checkReports', 'orgQuestions',
   'judges', 'insp', 'admins', 'chat', 'accessReq', 'strikeTasks',
-  'allUsers', 'helpDesk', 'logs'
+  'allUsers', 'helpDesk', 'logs', 'settings'
 ];
 
 const NAV_ICONS = {
@@ -101,7 +125,8 @@ const NAV_ICONS = {
   strikeTasks:'<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>',
   allUsers:   '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="12" r="1"/><circle cx="3" cy="18" r="1"/>',
   helpDesk:   '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .3c0 1.5-2.5 2-2.5 3.5"/><circle cx="12" cy="17" r="0.5" fill="currentColor"/>',
-  logs:       '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>'
+  logs:       '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
+  settings:   '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.6 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.6a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.4 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.35.35.68.6 1 .3.3.7.45 1.1.4H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.6z"/>'
 };
 
 const WEEK_DAYS = ['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота','Воскресенье'];
@@ -112,14 +137,16 @@ const DEFAULT_ORG_QUESTION_CATEGORIES = Object.freeze([
 ]);
 
 /* ============================  СЛОЙ ХРАНЕНИЯ  ============================ */
+const CLOUD_OBJECT_KEYS = Object.freeze(['rolePermissions', 'userPermissions']);
 const CLOUD_KEYS = Object.freeze([
   'accessRequests', 'helpRequests', 'passwordResetCodes', 'lawsuits', 'checks', 'checkReports',
   'lawsuitCategories',
   'orgQuestions', 'orgQuestionCategories',
   'judges', 'insp', 'admins', 'announcements', 'chatTickets', 'strikeTasks',
-  'revokedUsers', 'logs', 'nextIds'
+  'revokedUsers', 'logs', 'nextIds', ...CLOUD_OBJECT_KEYS
 ]);
-const CLOUD_ARRAY_KEYS = CLOUD_KEYS.filter(key => key !== 'announcements' && key !== 'nextIds');
+const CLOUD_ARRAY_KEYS = CLOUD_KEYS.filter(key =>
+  key !== 'announcements' && key !== 'nextIds' && !CLOUD_OBJECT_KEYS.includes(key));
 const DB_ARRAY_KEYS = [...CLOUD_ARRAY_KEYS];
 let CLOUD_SYNC = null;
 const PORTAL_API_REMOTE = 'https://arizonlovegoss.vercel.app/api/portal';
@@ -294,6 +321,8 @@ const SEED = {
   announcements: 'Добро пожаловать на портал ГОС! Здесь публикуются объявления следящих: график заседаний, проверки и важные распоряжения. Следите за обновлениями.',
   chatTickets: [],
   logs: [],
+  rolePermissions: {},
+  userPermissions: {},
   nextIds: { access: 4, help: 2, lawsuits: 4, checks: 4, orgQuestions: 6, judges: 3, insp: 4, admins: 4, tickets: 2, logs: 1 }
 };
 
@@ -317,7 +346,8 @@ function seedIfEmpty() {
 seedIfEmpty();
 for (const key of CLOUD_KEYS) {
   const fallback = key === 'nextIds' ? SEED.nextIds
-    : key === 'announcements' ? SEED.announcements : [];
+    : key === 'announcements' ? SEED.announcements
+    : CLOUD_OBJECT_KEYS.includes(key) ? {} : [];
   writeLocalData(key, key === 'passwordResetCodes' ? [] : sanitizeClientSecrets(DB.get(key, fallback)));
 }
 
@@ -605,22 +635,72 @@ function icon(paths) {
 
 /* ============================  ДОСТУП  ============================ */
 const roleOf = nick => nick; // роль хранится в объекте пользователя
+function currentRolePermissionMap(role) {
+  const defaults = defaultPermissionsForRole(role);
+  const stored = DB.get('rolePermissions', {});
+  const custom = isPlainObject(stored) && isPlainObject(stored[role]) ? stored[role] : {};
+  const result = {};
+  for (const key of PERMISSION_KEYS) {
+    result[key] = typeof custom[key] === 'boolean' ? custom[key] : Boolean(defaults[key]);
+  }
+  return result;
+}
+// Единая проверка прав: FULL_ACCESS/Основатель/Samuel_Sung — всегда true,
+// затем индивидуальные права пользователя, затем права его роли.
+function hasPermission(user, permKey) {
+  if (!user || !PERMISSION_KEYS.includes(permKey)) return false;
+  const role = typeof user.role === 'string' ? user.role : '';
+  const nickKey = portalNickKey(user.nick);
+  if (isFounderSession(user) || nickKey === 'samuel_sung' || FULL_ACCESS.includes(role)) return true;
+  const personalMap = DB.get('userPermissions', {});
+  const personal = isPlainObject(personalMap) ? personalMap[nickKey] : null;
+  if (isPlainObject(personal) && typeof personal[permKey] === 'boolean') return personal[permKey];
+  const roleMap = DB.get('rolePermissions', {});
+  const rolePerms = isPlainObject(roleMap) ? roleMap[role] : null;
+  if (isPlainObject(rolePerms) && typeof rolePerms[permKey] === 'boolean') return rolePerms[permKey];
+  return Boolean(defaultPermissionsForRole(role)[permKey]);
+}
+function canWriteContent() { return hasPermission(state.user, 'can_write'); }
+function canManageReports() { return hasPermission(state.user, 'can_manage_reports'); }
+function canApproveAccessRequests() { return hasPermission(state.user, 'can_approve_access'); }
+function canManageRoles() { return hasPermission(state.user, 'can_manage_roles'); }
 function hasAccess(section) {
-  return Boolean(state.user && (isFounderSession(state.user) ||
-    (SECTION_ACCESS[section] && SECTION_ACCESS[section].roles.includes(state.user.role))));
+  if (!state.user) return false;
+  if (isFounderSession(state.user)) return true;
+  if (section === 'settings') return canManageRoles();
+  const role = state.user.role;
+  if (section === 'accessReq') {
+    return canApproveAccessRequests() || Boolean(SECTION_ACCESS[section]?.roles.includes(role));
+  }
+  if (section === 'chat') {
+    return canWriteContent() || Boolean(SECTION_ACCESS[section]?.roles.includes(role));
+  }
+  if (section === 'checkReports') {
+    return canManageReports() || Boolean(SECTION_ACCESS[section]?.roles.includes(role));
+  }
+  if (['admins', 'judges', 'insp'].includes(section)) {
+    return Boolean(SECTION_ACCESS[section]?.roles.includes(role)) ||
+      canEditLists() || hasPermission(state.user, 'can_add_delete');
+  }
+  return Boolean(SECTION_ACCESS[section] && SECTION_ACCESS[section].roles.includes(role));
 }
 function canEditAll() { return Boolean(state.user && (isFounderSession(state.user) || FULL_ACCESS.includes(state.user.role))); }
 function hasFullAccess() { return Boolean(state.user && (isFounderSession(state.user) || FULL_ACCESS.includes(state.user.role))); }
 function isPsCaAssistant() { return Boolean(state.user && state.user.role === 'ПС ЦА'); }
-function canRevokeOrDeleteUsers() { return hasFullAccess() && !isPsCaAssistant(); }
-function canChangeApprovedUserRoles() { return hasFullAccess() && !isPsCaAssistant(); }
-function canManageStaffStrikes() { return hasFullAccess() && !isPsCaAssistant(); }
-function canManageStaffWarnings() { return hasFullAccess() && !isPsCaAssistant(); }
+function canRevokeOrDeleteUsers() { return hasPermission(state.user, 'can_add_delete') && !isPsCaAssistant(); }
+function canChangeApprovedUserRoles() {
+  return hasPermission(state.user, 'can_edit_lists') &&
+    (hasPermission(state.user, 'can_add_delete') || hasFullAccess()) && !isPsCaAssistant();
+}
+function canManageStaffStrikes() { return hasPermission(state.user, 'can_edit_lists') && !isPsCaAssistant(); }
+function canManageStaffWarnings() { return hasPermission(state.user, 'can_edit_lists') && !isPsCaAssistant(); }
 function canEditSection(sec) { return hasAccess(sec) && SECTION_ACCESS[sec].edit && canEditAll(); }
-// Редактирование справочников доступно только полному доступу (Следящие, Основатель, seed-аккаунт создателя).
-// Остальные роли, включая Губернатора и Вице-губернатора, работают в режиме просмотра и копирования.
+// Редактирование списков и справочников управляется правами can_edit_lists / can_add_delete.
 function canEditLists() {
-  return hasFullAccess();
+  return hasPermission(state.user, 'can_edit_lists');
+}
+function canAddDeleteLists() {
+  return hasPermission(state.user, 'can_add_delete');
 }
 
 /* ============================  ЗАЩИТА ОТ ПЕРЕБОРА ПАРОЛЕЙ  ============================ */
@@ -1597,7 +1677,8 @@ function render() {
     orgQuestions: renderOrgQuestions, judges: renderStaff,
     insp: renderStaff, admins: renderStaff, chat: renderChat,
     accessReq: renderAccessRequests, strikeTasks: renderStrikeTasks,
-    allUsers: renderAllUsers, helpDesk: renderHelpDesk, logs: renderLogs
+    allUsers: renderAllUsers, helpDesk: renderHelpDesk, logs: renderLogs,
+    settings: renderSettings
   };
   if (section === 'dashboard') renderDashboard(content);
   else (renderers[section] || renderDashboard)(content, section);
@@ -1609,6 +1690,7 @@ function renderDashboard(root) {
   const reqs = DB.get('accessRequests', []);
   const pend = (Array.isArray(reqs) ? reqs : []).filter(r => r && r.status === 'pending').length;
   const editable = canEditAll();
+  const canWrite = canWriteContent();
   const canImportBackup = canRevokeOrDeleteUsers();
   const announce = DB.get('announcements', '');
   const dbModeBadge = '<div style="margin-top:8px"><span class="badge ok" title="Рабочие разделы синхронизируются с Firebase Realtime Database">Портал: Firebase (облачная БД)</span>' +
@@ -1638,7 +1720,7 @@ function renderDashboard(root) {
       '</div></div>' : '') +
     '<div class="panel glass"><div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">' +
     '<h3>Объявления следящих</h3>' +
-    (editable ? '<button class="btn btn-primary btn-sm" id="editAnnounce">Редактировать</button>' : '') + '</div>' +
+    (canWrite ? '<button class="btn btn-primary btn-sm" id="editAnnounce">Редактировать</button>' : '') + '</div>' +
     '<p style="font-size:13.5px;line-height:1.7;white-space:pre-wrap">' + esc(announce) + '</p></div>' +
     '<div class="panel glass"><h3 style="margin-bottom:10px">Правила портала</h3>' +
     '<p class="muted" style="font-size:13.5px;line-height:1.7">Выберите раздел в меню слева. Следящие и высшая администрация могут добавлять, редактировать и удалять любые записи. Руководство и отдел Insp работают с графиком проверок, вопросами к проверкам организаций и списками. Судьи и сотрудники Insp могут просматривать списки и писать в «Связь со следящими».</p></div>';
@@ -1660,8 +1742,8 @@ function renderDashboard(root) {
     );
     $('#cancelM').addEventListener('click', closeModal);
     $('#annForm').addEventListener('submit', e => {
-      if (!hasFullAccess()) return;
       e.preventDefault();
+      if (!canWriteContent()) return toast('Нет прав на изменение объявлений.', 'err');
       DB.set('announcements', clip($('#annText').value.trim(), 1000));
       closeModal(); toast('Объявления сохранены', 'ok');
       renderDashboard($('#mainContent'));
@@ -2613,7 +2695,7 @@ const CHECK_COLS = ['day', 'fraction', 'time', 'insp', 'status'];
 
 function renderChecks(root) {
   const rows = DB.get('checks', []) || [];
-  const editable = canEditLists();
+  const editable = canEditAll();
   root.innerHTML =
     '<div class="page-head" style="display:flex;flex-wrap:wrap;gap:10px"><div><h2>' + esc(SECTION_ACCESS.checks.title) + '</h2>' +
     '<p>' + (editable ? 'Кликните по ячейке, чтобы изменить значение. Изменения сохраняются автоматически.' : 'Просмотр графика проверок.') + '</p></div>' +
@@ -2790,13 +2872,12 @@ function isReportScore(value) {
 }
 
 function canEditCheckReport(report) {
-  return hasFullAccess() || Boolean(state.user && report &&
-    typeof report.authorNick === 'string' &&
-    report.authorNick.toLowerCase() === state.user.nick.toLowerCase());
+  return Boolean(state.user && report && canManageReports());
 }
 
 function renderCheckReports(root) {
   if (!hasAccess('checkReports')) return;
+  const canManage = canManageReports();
   const records = DB.get('checkReports', []);
   const data = Array.isArray(records) ? records : [];
   const period = getCurrentWeekPeriod();
@@ -2817,8 +2898,8 @@ function renderCheckReports(root) {
       ? '<div class="page-head" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
           '<div><h3>Неделя ' + esc(formatReportDate(period.start)) + ' — ' + esc(formatReportDate(period.end)) + '</h3></div>' +
           '<div class="actions">' +
-            (!weekArchive ? '<button type="button" class="btn btn-primary btn-sm" id="addCheckReport">Добавить отчёт / проверку</button>' : '') +
-            (hasFullAccess() ? '<button type="button" class="btn btn-outline btn-sm" id="closeCheckReportWeek"' +
+            (canManage && !weekArchive ? '<button type="button" class="btn btn-primary btn-sm" id="addCheckReport">Добавить отчёт / проверку</button>' : '') +
+            (canManage ? '<button type="button" class="btn btn-outline btn-sm" id="closeCheckReportWeek"' +
               (!currentReports.length || weekArchive ? ' disabled' : '') + '>Закрыть неделю (перенести в Архив)</button>' : '') +
           '</div></div>' +
           (weekArchive ? '<div class="panel glass">Эта неделя уже закрыта и находится в архиве.</div>' : '') +
@@ -2829,7 +2910,7 @@ function renderCheckReports(root) {
                 return '<tr><td>' + esc(day) + '</td><td colspan="6" class="muted">Отчётов нет</td></tr>';
               }
               return dayReports.map(report => {
-                const actions = !weekArchive && canEditCheckReport(report)
+                const actions = canManage && !weekArchive && canEditCheckReport(report)
                   ? '<button type="button" class="btn btn-outline btn-sm edit-check-report" data-id="' + esc(report.id) + '">Изменить</button>'
                   : '—';
                 return '<tr><td>' + esc(day) + '</td><td>' + esc(report.organization || '') + '</td>' +
@@ -2849,7 +2930,7 @@ function renderCheckReports(root) {
   });
   root.querySelector('#addCheckReport')?.addEventListener('click', () => openCheckReportModal(null));
   root.querySelector('#closeCheckReportWeek')?.addEventListener('click', async () => {
-    if (!hasFullAccess()) return;
+    if (!canManageReports()) return toast('Нет прав проверять и закрывать отчёты.', 'err');
     const latest = DB.get('checkReports', []);
     const currentPeriod = getCurrentWeekPeriod();
     if (latest.some(item => item && item.kind === 'archive' && item.weekStart === currentPeriod.start)) {
@@ -2927,6 +3008,7 @@ function renderCheckReportArchive(data, currentWeekStart) {
 
 function openCheckReportModal(existing) {
   if (!hasAccess('checkReports')) return;
+  if (!canManageReports()) return toast('Нет прав проверять и закрывать отчёты.', 'err');
   if (existing && !canEditCheckReport(existing)) return toast('Нет доступа к редактированию этого отчёта.', 'err');
   const period = getCurrentWeekPeriod();
   const values = existing || {};
@@ -2953,7 +3035,9 @@ function openCheckReportModal(existing) {
   $('#cancelM')?.addEventListener('click', closeModal);
   $('#checkReportForm')?.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!hasAccess('checkReports') || (existing && !canEditCheckReport(existing))) return;
+    if (!hasAccess('checkReports') || !canManageReports() || (existing && !canEditCheckReport(existing))) {
+      return toast('Нет прав проверять и закрывать отчёты.', 'err');
+    }
     if (getCurrentWeekPeriod().start !== period.start) {
       return toast('Неделя изменилась. Откройте форму заново для текущего периода.', 'err');
     }
@@ -3200,17 +3284,19 @@ function renderStaff(root, section) {
   const cfg = STAFF_CONFIG[section];
   const people = DB.get(section, []) || [];
   const editable = canEditLists();
+  const canAdd = canAddDeleteLists();
   const canDelete = canRevokeOrDeleteUsers();
   const canChangeStrikes = canManageStaffStrikes();
   const canChangeWarnings = canManageStaffWarnings();
-  const roleOptions = hasFullAccess() ? ROLES.map(r => r.name)
+  const showActions = editable || canDelete || canChangeStrikes || canChangeWarnings;
+  const roleOptions = (editable || canAdd) ? ROLES.map(r => r.name)
     : section === 'judges' ? ['Судья']
     : section === 'insp' ? ['Глава Insp', 'Зам. Главы Insp', 'Сотрудник отдела Insp']
     : FULL_ACCESS.concat(['Губернатор', 'Вице-губернатор']);
 
   root.innerHTML =
     '<div class="page-head" style="display:flex;flex-wrap:wrap;gap:10px"><div><h2>' + esc(cfg.title) + '</h2><p>' + esc(cfg.sub) + '</p></div>' +
-    (editable ? '<div class="actions"><button class="btn btn-primary btn-sm" id="addPerson">+ Добавить запись</button></div>' : '') + '</div>' +
+    (canAdd ? '<div class="actions"><button class="btn btn-primary btn-sm" id="addPerson">+ Добавить запись</button></div>' : '') + '</div>' +
     '<div class="person-grid">' +
     (people.length ? people.map(p =>
       '<div class="person-card glass" data-id="' + esc(p.id) + '">' +
@@ -3222,9 +3308,9 @@ function renderStaff(root, section) {
           '<span>Выговоры: <b class="strikes ' + (rosterCounterValue(p, 'strikes') >= 2 ? 'high' : rosterCounterValue(p, 'strikes') === 1 ? 'mid' : 'low') + '">' + rosterCounterValue(p, 'strikes') + '/3</b></span>' +
           '<span>Предупреждения: <b class="strikes ' + (rosterCounterValue(p, 'warnings') >= 2 ? 'high' : rosterCounterValue(p, 'warnings') === 1 ? 'mid' : 'low') + '">' + rosterCounterValue(p, 'warnings') + '/3</b></span>' +
         '</div>' +
-        (editable ? '<div class="person-actions">' +
+        (showActions ? '<div class="person-actions">' +
           '<span class="status-pill ' + (rosterCounterValue(p, 'strikes') >= 3 ? 'rejected' : rosterCounterValue(p, 'strikes') >= 1 ? 'pending' : 'approved') + '">' + (rosterCounterValue(p, 'strikes') >= 3 ? 'Уволен' : 'Активен') + '</span>' +
-          '<button class="btn btn-icon edit-p" title="Редактировать">' + '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></button>' +
+          (editable ? '<button class="btn btn-icon edit-p" title="Редактировать">' + '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></button>' : '') +
           (canChangeStrikes ? '<button type="button" class="btn btn-outline btn-sm roster-counter-btn" data-field="strikes" data-delta="1">+ Выговор</button>' +
             '<button type="button" class="btn btn-outline btn-sm roster-counter-btn" data-field="strikes" data-delta="-1">- Выговор</button>' : '') +
           (canChangeWarnings ? '<button type="button" class="btn btn-outline btn-sm roster-counter-btn" data-field="warnings" data-delta="1">+ Пред</button>' +
@@ -3233,11 +3319,15 @@ function renderStaff(root, section) {
         '</div>' : '') + '</div>'
     ).join('') : '<div class="panel glass empty-state" style="grid-column:1/-1">Список пуст</div>') + '</div>';
 
-  if (!editable) return;
-  $('#addPerson').addEventListener('click', () => personModal(section, roleOptions, null));
+  if (!showActions) return;
+  $('#addPerson')?.addEventListener('click', () => {
+    if (!canAddDeleteLists()) return toast('Нет прав добавлять записи в списки.', 'err');
+    personModal(section, roleOptions, null);
+  });
   root.querySelectorAll('.person-card').forEach(card => {
     const id = Number(card.dataset.id);
     card.querySelector('.edit-p')?.addEventListener('click', () => {
+      if (!canEditLists()) return toast('Нет прав редактировать списки.', 'err');
       personModal(section, roleOptions, DB.get(section).find(x => x.id === id));
     });
     card.querySelectorAll('.roster-counter-btn').forEach(button => {
@@ -3246,7 +3336,7 @@ function renderStaff(root, section) {
       ));
     });
     card.querySelector('.del-p')?.addEventListener('click', async () => {
-      if (!canRevokeOrDeleteUsers()) return;
+      if (!canRevokeOrDeleteUsers()) return toast('Нет прав удалять записи из списков.', 'err');
       const person = DB.get(section).find(x => x.id === id);
       if (!person) return toast('Сотрудник не найден', 'err');
       if (!await confirmModal('Полностью удалить ' + person.nick + ' из портала и Firebase? Доступ будет отозван во всех списках.')) return;
@@ -3259,7 +3349,9 @@ function renderStaff(root, section) {
 }
 
 function personModal(section, roleOptions, existing) {
-  if (!hasFullAccess()) return;
+  if (existing ? !canEditLists() : !canAddDeleteLists()) {
+    return toast(existing ? 'Нет прав редактировать списки.' : 'Нет прав добавлять записи в списки.', 'err');
+  }
   openModal(
     '<h3>' + (existing ? 'Редактировать сотрудника' : 'Новый сотрудник') + '</h3>' +
     '<form id="pForm">' +
@@ -3274,13 +3366,18 @@ function personModal(section, roleOptions, existing) {
   );
   $('#cancelM').addEventListener('click', closeModal);
   $('#pForm').addEventListener('submit', async e => {
-    if (!hasFullAccess()) return;
     e.preventDefault();
+    if (existing ? !canEditLists() : !canAddDeleteLists()) {
+      return toast(existing ? 'Нет прав редактировать списки.' : 'Нет прав добавлять записи в списки.', 'err');
+    }
     const list = DB.get(section, []);
     const nick = clip($('#pNick').value.trim(), 32);
     const role = $('#pRole').value;
     if (!NICK_PATTERN.test(nick)) return toast('Ник должен быть в формате Nick_Name, например Ivan_Petrov', 'err');
     if (!roleOptions.includes(role)) return toast('Некорректная роль', 'err');
+    if (existing && rosterSectionForRole(role) !== section && !canAddDeleteLists()) {
+      return toast('Для перемещения пользователя в другой список нужно право добавления и удаления записей.', 'err');
+    }
     if (existing && isPsCaAssistant() && role !== existing.role) {
       return toast('ПС ЦА не может менять или снимать роль существующего пользователя.', 'err');
     }
@@ -3390,6 +3487,7 @@ function openRosterCounterModal(section, id, field, delta) {
 
 /* ============================  ЗАЯВКИ НА ДОСТУП  ============================ */
 function renderAccessRequests(root) {
+  const canApprove = canApproveAccessRequests();
   const reqs = (DB.get('accessRequests', []) || []).slice().sort((a, b) => b.time - a.time);
   const statusLabels = { pending: 'На рассмотрении', approved: 'Одобрено', rejected: 'Отклонено' };
   root.innerHTML =
@@ -3409,7 +3507,7 @@ function renderAccessRequests(root) {
             : '');
       return '<div class="request-card glass" data-id="' + esc(r.id) + '">' +
         '<div class="req-info"><div class="req-nick">' + esc(r.nick) + '</div>' +
-        (r.status === 'pending' && hasFullAccess()
+        (r.status === 'pending' && canApprove
           ? '<select class="approve-role">' +
             (!ROLES.some(role => role.name === r.role) ? '<option value="" selected disabled>Некорректная должность</option>' : '') +
             ROLES.map(role => '<option value="' + esc(role.name) + '"' + (role.name === r.role ? ' selected' : '') + '>' + esc(role.name) + '</option>').join('') +
@@ -3421,7 +3519,7 @@ function renderAccessRequests(root) {
         applicantDiscordHtml +
         '<div class="req-time">' + new Date(r.time).toLocaleString('ru-RU') + '</div></div>' +
         '<span class="status-pill ' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? r.status : 'rejected') + '">' + (Object.prototype.hasOwnProperty.call(statusLabels, r.status) ? statusLabels[r.status] : 'Отклонено') + '</span>' +
-        (r.status === 'pending' ? '<div class="request-actions">' +
+        (r.status === 'pending' && canApprove ? '<div class="request-actions">' +
           '<button class="btn btn-ok btn-sm approve-r">Одобрить</button>' +
           '<button class="btn btn-danger btn-sm reject-r">Отклонить</button></div>' : '') +
       '</div>';
@@ -3439,7 +3537,9 @@ function renderAccessRequests(root) {
 }
 
 async function setReqStatus(id, status, root, role) {
-  if (!hasFullAccess() || !['approved', 'rejected'].includes(status)) return;
+  if (!canApproveAccessRequests() || !['approved', 'rejected'].includes(status)) {
+    return toast('Нет прав одобрять и отклонять заявки на доступ.', 'err');
+  }
   const reqs = DB.get('accessRequests', []);
   const r = reqs.find(x => String(x.id) === String(id));
   if (!r) return toast('Заявка не найдена', 'err');
@@ -3466,8 +3566,10 @@ async function setReqStatus(id, status, root, role) {
     updateNavBadges();
     return;
   }
+  // Если у одобряющего нет прав добавлять/удалять записи списков, обновляем списки
+  // только локально; сервер синхронизирует их сам при следующем sync (reconcileRoleLists).
   const rosterSynced = status === 'approved'
-    ? (await syncUserToRoleList(target)).ok
+    ? (await syncUserToRoleList(target, canAddDeleteLists())).ok
     : true;
   logAction((status === 'approved' ? 'Одобрил заявку: ' : 'Отклонил заявку: ') + r.nick + ' (' + (status === 'approved' ? approvedRole : r.role) + ')');
   if (status === 'approved' && !rosterSynced) logAction('Не удалось полностью обновить списки должностей для ' + target.nick);
@@ -4042,7 +4144,7 @@ function normalizeDiscordContact(value) {
 }
 
 async function openUserContactsModal(id) {
-  if (!hasFullAccess()) return;
+  if (!hasPermission(state.user, 'can_edit_lists')) return toast('Нет прав редактировать списки.', 'err');
   const user = await findApprovedUserForAction(id);
   if (!user) return toast('Пользователь не найден', 'err');
   openModal(
@@ -4061,7 +4163,7 @@ async function openUserContactsModal(id) {
   $('#cancelM')?.addEventListener('click', closeModal);
   $('#userContactsForm')?.addEventListener('submit', async e => {
     e.preventDefault();
-    if (!hasFullAccess()) return;
+    if (!hasPermission(state.user, 'can_edit_lists')) return toast('Нет прав редактировать списки.', 'err');
     const vkInput = $('#userVkUrl').value.trim();
     const vkUrl = normalizeVkUrl(vkInput);
     if (vkInput && !vkUrl) return toast('Укажите корректную HTTPS-ссылку vk.ru или vk.com.', 'err');
@@ -4085,8 +4187,8 @@ async function openUserContactsModal(id) {
   });
 }
 
-function allUsersRowsHtml(list, canManage, canRevoke = canManage) {
-  const cols = canManage ? 7 : 6;
+function allUsersRowsHtml(list, canManage, canRevoke = canManage, canEditContacts = canManage) {
+  const cols = canManage || canRevoke ? 7 : 6;
   if (!list.length) {
     return '<tr><td colspan="' + cols + '" style="text-align:center;color:var(--muted);padding:30px">Пользователи не найдены</td></tr>';
   }
@@ -4097,13 +4199,16 @@ function allUsersRowsHtml(list, canManage, canRevoke = canManage) {
     const discordId = String(r.discord_id || r.discord || '');
     const vkUrl = normalizeVkUrl(r.vk_url || r.vk);
     let actions = '';
-    if (canManage) {
+    if (canManage || canRevoke) {
       if (isSeedAccountRecord(r)) {
-        actions = '<td style="white-space:nowrap"><button type="button" class="btn btn-outline btn-sm contacts-edit-btn" data-id="' + esc(r.id) + '">Контакты</button> ' +
+        actions = '<td style="white-space:nowrap">' +
+          (canEditContacts ? '<button type="button" class="btn btn-outline btn-sm contacts-edit-btn" data-id="' + esc(r.id) + '">Контакты</button> ' : '') +
           '<span class="badge violet" title="Служебный аккаунт создателя защищён от изменения роли и удаления">Защищённый аккаунт</span></td>';
       } else {
         actions = '<td style="white-space:nowrap"><div style="display:flex;gap:7px;flex-wrap:wrap">' +
-          '<button type="button" class="btn btn-outline btn-sm contacts-edit-btn" data-id="' + esc(r.id) + '">Контакты</button>' +
+          (canEditContacts
+            ? '<button type="button" class="btn btn-outline btn-sm contacts-edit-btn" data-id="' + esc(r.id) + '">Контакты</button>'
+            : '') +
           (canChangeApprovedUserRoles()
             ? '<button type="button" class="btn btn-outline btn-sm role-change-btn" data-id="' + esc(r.id) + '">Сменить роль</button>'
             : '') +
@@ -4140,9 +4245,11 @@ function paintAllUsers(root) {
     return [r.nick, r.role, meta.group, r.fraction, r.discord_id, r.discord, r.vk_url, r.vk]
       .some(v => String(v || '').toLowerCase().includes(query));
   }) : all;
-  const canManage = hasFullAccess();
+  const canEditContacts = hasPermission(state.user, 'can_edit_lists');
+  const canChangeRoles = canChangeApprovedUserRoles();
   const canRevoke = canRevokeOrDeleteUsers();
-  tbody.innerHTML = allUsersRowsHtml(list, canManage, canRevoke);
+  const canManage = canEditContacts || canChangeRoles || canRevoke || hasPermission(state.user, 'can_add_delete');
+  tbody.innerHTML = allUsersRowsHtml(list, canManage, canRevoke, canEditContacts);
   const count = root.querySelector('#allUsersCount');
   if (count) count.textContent = query
     ? 'Найдено: ' + list.length + ' из ' + all.length
@@ -4177,15 +4284,19 @@ function bindDiscordCopyButtons(root) {
 }
 
 function renderAllUsers(root) {
-  const canManage = hasFullAccess();
+  const canEditContacts = hasPermission(state.user, 'can_edit_lists');
+  const canChangeRoles = canChangeApprovedUserRoles();
   const canRevoke = canRevokeOrDeleteUsers();
+  const canManage = canEditContacts || canChangeRoles || canRevoke || hasPermission(state.user, 'can_add_delete');
   root.innerHTML =
     '<div class="page-head"><h2>' + esc(SECTION_ACCESS.allUsers.title) + '</h2>' +
     '<p>Все одобренные пользователи портала. ' +
     (canManage
       ? canRevoke
         ? 'Вы можете менять роли и отзывать доступ — изменения сохраняются в Firebase.'
-        : 'Вы можете работать с контактами — изменения сохраняются в Firebase.'
+        : canEditContacts
+          ? 'Вы можете работать с контактами — изменения сохраняются в Firebase.'
+          : 'Вам доступны действия с пользователями согласно выданным правам.'
       : 'Просмотр списка пользователей.') +
     '</p></div>' +
     '<div class="ls-toolbar glass" style="flex-direction:row;align-items:center;flex-wrap:wrap;gap:12px">' +
@@ -4202,7 +4313,7 @@ function renderAllUsers(root) {
 }
 
 async function openRoleChangeModal(id) {
-  if (!hasFullAccess()) return;
+  if (!canChangeApprovedUserRoles()) return toast('Нет прав на смену роли.', 'err');
   if (isPsCaAssistant()) {
     return toast('ПС ЦА не может менять или снимать роль существующего пользователя.', 'err');
   }
@@ -4349,6 +4460,268 @@ async function generatePasswordResetCode(helpRequestId) {
   $('#closePasswordResetCode').addEventListener('click', closeModal);
 }
 
+/* ============================  НАСТРОЙКИ: РОЛИ И ПРАВА  ============================ */
+function readRolePermissionsStore() {
+  const stored = DB.get('rolePermissions', {});
+  return isPlainObject(stored) ? { ...stored } : {};
+}
+function readUserPermissionsStore() {
+  const stored = DB.get('userPermissions', {});
+  return isPlainObject(stored) ? { ...stored } : {};
+}
+function userPermissionStateForNick(nick) {
+  const key = portalNickKey(nick);
+  const person = getAllApprovedUsers().find(u => portalNickKey(u.nick) === key);
+  const roleState = currentRolePermissionMap(person ? person.role : '');
+  const store = readUserPermissionsStore();
+  const personal = store[key];
+  if (isPlainObject(personal)) {
+    for (const permKey of PERMISSION_KEYS) {
+      if (typeof personal[permKey] === 'boolean') roleState[permKey] = personal[permKey];
+    }
+  }
+  return roleState;
+}
+function permissionCheckboxHtml(className, perm, checked, disabled) {
+  return '<label class="glass" style="display:flex;align-items:flex-start;gap:10px;padding:11px 12px;border-radius:12px;cursor:' +
+    (disabled ? 'not-allowed;opacity:.72' : 'pointer') + '">' +
+    '<input type="checkbox" class="' + className + '" data-perm-key="' + esc(perm.key) + '" style="width:auto;margin:3px 0 0"' +
+    (checked ? ' checked' : '') + (disabled ? ' disabled' : '') + '>' +
+    '<span style="line-height:1.4"><b style="font-size:13px">' + esc(perm.label) + '</b>' +
+    '<br><small style="color:var(--muted);font-family:monospace">' + esc(perm.key) + '</small></span></label>';
+}
+function renderSettings(root) {
+  if (!hasAccess('settings')) return;
+  const activeTab = root.dataset.settingsTab === 'users' ? 'users' : 'roles';
+  const selectedRole = ROLES.some(r => r.name === root.dataset.settingsRole)
+    ? root.dataset.settingsRole
+    : (ROLES.find(r => !FULL_ACCESS.includes(r.name)) || ROLES[0]).name;
+  const rolePerms = currentRolePermissionMap(selectedRole);
+  const roleIsFull = FULL_ACCESS.includes(selectedRole);
+  const userStore = readUserPermissionsStore();
+  const approvedUsers = getAllApprovedUsers();
+  const userMap = new Map();
+  approvedUsers.forEach(user => {
+    if (user && typeof user.nick === 'string') userMap.set(portalNickKey(user.nick), user);
+  });
+  for (const key of Object.keys(userStore)) {
+    if (!userMap.has(key)) userMap.set(key, { nick: key, role: 'Индивидуальные права' });
+  }
+  const userOptions = Array.from(userMap.values()).sort(compareRosterNicks);
+  const selectedUserInput = String(root.dataset.settingsUser || '').trim();
+  const selectedUserPerson = selectedUserInput
+    ? approvedUsers.find(user => user && portalNickKey(user.nick) === portalNickKey(selectedUserInput))
+    : null;
+  const selectedUser = selectedUserPerson ? selectedUserPerson.nick : selectedUserInput;
+  const selectedUserState = selectedUser ? userPermissionStateForNick(selectedUser)
+    : Object.fromEntries(PERMISSION_KEYS.map(key => [key, false]));
+  const specialKeys = Object.keys(userStore).filter(key => isPlainObject(userStore[key]));
+  const specialRows = specialKeys.length
+    ? specialKeys.map(key => {
+      const flags = userStore[key];
+      const enabledLabels = PERMISSION_DEFINITIONS
+        .filter(perm => flags[perm.key] === true)
+        .map(perm => perm.label);
+      const person = approvedUsers.find(user => portalNickKey(user.nick) === key);
+      const displayNick = person ? person.nick : key;
+      return '<div class="glass" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px;border-radius:12px;margin-bottom:8px">' +
+        '<div style="min-width:220px;flex:1"><b>' + esc(displayNick) + '</b>' +
+          (person ? ' <span class="muted" style="font-size:12px">· ' + esc(person.role) + '</span>' : '') +
+          '<div class="muted" style="font-size:12.5px;line-height:1.5;margin-top:4px">' +
+            (enabledLabels.length ? esc(enabledLabels.join('; ')) : 'Все права отключены индивидуально') +
+          '</div></div>' +
+        '<div style="display:flex;gap:7px;flex-wrap:wrap">' +
+          '<button type="button" class="btn btn-outline btn-sm" data-load-user-perm="' + esc(displayNick) + '">Открыть</button>' +
+          '<button type="button" class="btn btn-danger btn-sm" data-reset-user-perm="' + esc(key) + '">Сбросить</button>' +
+        '</div></div>';
+    }).join('')
+    : '<div class="muted" style="font-size:13px;padding:8px 0">Индивидуальные права пока никому не выданы.</div>';
+
+  root.innerHTML =
+    '<div class="page-head"><h2>' + esc(SECTION_ACCESS.settings.title) + '</h2>' +
+      '<p>Редактор ролей и индивидуальных прав. Изменения сохраняются в Firebase и сразу применяются к пользователям портала.</p></div>' +
+    '<div class="panel glass">' +
+      '<h3 style="margin-bottom:6px">Редактор ролей и индивидуальных прав</h3>' +
+      '<p class="muted" style="font-size:13px;line-height:1.6">Базовые права задаются для должности, а индивидуальные права по нику имеют приоритет над правами роли. Роли FULL_ACCESS всегда имеют полный доступ.</p>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:14px 0">' +
+        '<button type="button" class="btn btn-sm ' + (activeTab === 'roles' ? 'btn-primary' : 'btn-outline') + '" data-perm-tab="roles">Права по ролям</button>' +
+        '<button type="button" class="btn btn-sm ' + (activeTab === 'users' ? 'btn-primary' : 'btn-outline') + '" data-perm-tab="users">Индивидуальные права по нику</button>' +
+      '</div>' +
+      (activeTab === 'roles'
+        ? '<div>' +
+            '<label style="font-size:12px;color:var(--muted)">Роль / должность</label>' +
+            '<select id="rolePermRole">' + ROLES.map(role =>
+              '<option value="' + esc(role.name) + '"' + (role.name === selectedRole ? ' selected' : '') + '>' +
+                esc(role.name) + ' — ' + esc(role.group) + '</option>').join('') + '</select>' +
+            '<p class="muted" style="font-size:12.5px;margin:8px 0 12px">' +
+              (roleIsFull
+                ? 'Эта роль входит в FULL_ACCESS: все права всегда включены и не могут быть ограничены.'
+                : 'Отметьте базовые права роли. Индивидуальные права конкретного пользователя имеют приоритет.') +
+            '</p>' +
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-bottom:14px">' +
+              PERMISSION_DEFINITIONS.map(perm => permissionCheckboxHtml(
+                'role-perm-cb', perm, roleIsFull || rolePerms[perm.key], roleIsFull
+              )).join('') +
+            '</div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+              '<button type="button" class="btn btn-primary btn-sm" id="saveRolePerms"' + (roleIsFull ? ' disabled' : '') + '>Сохранить права роли</button>' +
+              '<button type="button" class="btn btn-outline btn-sm" id="resetRolePerms"' + (roleIsFull ? ' disabled' : '') + '>Сбросить к базовым</button>' +
+            '</div>' +
+          '</div>'
+        : '<div>' +
+            '<label style="font-size:12px;color:var(--muted)">Пользователь из общего списка</label>' +
+            '<select id="permUserSelect"><option value="">— выберите пользователя —</option>' + userOptions.map(user =>
+              '<option value="' + esc(user.nick) + '"' + (portalNickKey(user.nick) === portalNickKey(selectedUser) ? ' selected' : '') + '>' +
+                esc(user.nick) + ' — ' + esc(user.role || '') + '</option>').join('') + '</select>' +
+            '<label style="font-size:12px;color:var(--muted);margin-top:10px">Или введите ник вручную</label>' +
+            '<input type="text" id="permUserNick" maxlength="32" placeholder="Nick_Name" value="' + esc(selectedUser) + '" autocomplete="off">' +
+            '<p id="permUserHint" class="muted" style="font-size:12.5px;margin:8px 0 12px">' +
+              (selectedUser ? 'Показаны действующие права пользователя ' + esc(selectedUser) + ' (с учётом роли).' : 'Выберите пользователя или введите ник, чтобы настроить его индивидуальные права.') +
+            '</p>' +
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-bottom:14px">' +
+              PERMISSION_DEFINITIONS.map(perm => permissionCheckboxHtml(
+                'user-perm-cb', perm, selectedUserState[perm.key], !selectedUser
+              )).join('') +
+            '</div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px">' +
+              '<button type="button" class="btn btn-primary btn-sm" id="saveUserPerms">Сохранить права</button>' +
+              '<button type="button" class="btn btn-outline btn-sm" id="resetUserPerms">Сбросить индивидуальные права</button>' +
+            '</div>' +
+            '<h4 style="margin-bottom:10px">Пользователи с особыми правами</h4>' +
+            '<div id="specialPermsList">' + specialRows + '</div>' +
+          '</div>') +
+    '</div>';
+
+  root.querySelectorAll('[data-perm-tab]').forEach(button => {
+    button.addEventListener('click', () => {
+      root.dataset.settingsTab = button.dataset.permTab === 'users' ? 'users' : 'roles';
+      renderSettings(root);
+    });
+  });
+
+  if (activeTab === 'roles') {
+    const roleSelect = root.querySelector('#rolePermRole');
+    roleSelect?.addEventListener('change', () => {
+      root.dataset.settingsRole = roleSelect.value;
+      renderSettings(root);
+    });
+    root.querySelector('#saveRolePerms')?.addEventListener('click', async () => {
+      if (!canManageRoles()) return toast('Нет прав управлять ролями и правами.', 'err');
+      const role = roleSelect ? roleSelect.value : '';
+      if (!ROLES.some(item => item.name === role)) return toast('Выберите корректную роль.', 'err');
+      if (FULL_ACCESS.includes(role)) return toast('Роли FULL_ACCESS всегда имеют полный доступ.', 'info');
+      const permissions = {};
+      root.querySelectorAll('.role-perm-cb').forEach(cb => {
+        permissions[cb.dataset.permKey] = Boolean(cb.checked);
+      });
+      const next = readRolePermissionsStore();
+      next[role] = permissions;
+      if (await DB.set('rolePermissions', next) === false) return;
+      logAction('Обновил права роли: ' + role);
+      toast('Права роли сохранены', 'ok');
+      buildNav();
+      render();
+    });
+    root.querySelector('#resetRolePerms')?.addEventListener('click', async () => {
+      if (!canManageRoles()) return toast('Нет прав управлять ролями и правами.', 'err');
+      const role = roleSelect ? roleSelect.value : '';
+      if (!ROLES.some(item => item.name === role) || FULL_ACCESS.includes(role)) return;
+      const next = readRolePermissionsStore();
+      delete next[role];
+      if (await DB.set('rolePermissions', next) === false) return;
+      logAction('Сбросил права роли к базовым: ' + role);
+      toast('Права роли сброшены к базовым', 'ok');
+      buildNav();
+      render();
+    });
+  } else {
+    const userSelect = root.querySelector('#permUserSelect');
+    const userNickInput = root.querySelector('#permUserNick');
+    const hint = root.querySelector('#permUserHint');
+    const fact = key => PERMISSION_DEFINITIONS.find(perm => perm.key === key)?.label || key;
+
+    const updateUserCheckboxes = () => {
+      const nick = userNickInput ? userNickInput.value.trim() : '';
+      const stateForNick = nick ? userPermissionStateForNick(nick) : null;
+      root.querySelectorAll('.user-perm-cb').forEach(cb => {
+        cb.disabled = !nick;
+        cb.checked = Boolean(stateForNick && stateForNick[cb.dataset.permKey]);
+      });
+      if (hint) {
+        hint.textContent = nick
+          ? 'Показаны действующие права пользователя ' + nick + ' (с учётом роли).'
+          : 'Выберите пользователя или введите ник, чтобы настроить его индивидуальные права.';
+      }
+    };
+
+    userSelect?.addEventListener('change', () => {
+      if (!userNickInput) return;
+      if (userSelect.value) userNickInput.value = userSelect.value;
+      updateUserCheckboxes();
+    });
+    userNickInput?.addEventListener('input', updateUserCheckboxes);
+    userNickInput?.addEventListener('change', updateUserCheckboxes);
+
+    root.querySelector('#saveUserPerms')?.addEventListener('click', async () => {
+      if (!canManageRoles()) return toast('Нет прав управлять ролями и правами.', 'err');
+      const nick = clip(userNickInput ? userNickInput.value.trim() : '', 32);
+      if (!NICK_PATTERN.test(nick)) return toast('Ник должен быть в формате Nick_Name, например Ivan_Petrov', 'err');
+      const key = portalNickKey(nick);
+      const permissions = {};
+      root.querySelectorAll('.user-perm-cb').forEach(cb => {
+        permissions[cb.dataset.permKey] = Boolean(cb.checked);
+      });
+      const next = readUserPermissionsStore();
+      next[key] = permissions;
+      if (await DB.set('userPermissions', next) === false) return;
+      root.dataset.settingsUser = nick;
+      logAction('Обновил индивидуальные права пользователя: ' + nick + ' (' +
+        PERMISSION_DEFINITIONS.filter(perm => permissions[perm.key]).map(perm => fact(perm.key)).join('; ') + ')');
+      toast('Индивидуальные права сохранены', 'ok');
+      buildNav();
+      render();
+    });
+
+    root.querySelector('#resetUserPerms')?.addEventListener('click', async () => {
+      if (!canManageRoles()) return toast('Нет прав управлять ролями и правами.', 'err');
+      const nick = clip(userNickInput ? userNickInput.value.trim() : '', 32);
+      const key = portalNickKey(nick);
+      if (!key) return toast('Укажите ник пользователя.', 'err');
+      const next = readUserPermissionsStore();
+      if (!Object.prototype.hasOwnProperty.call(next, key)) return toast('У пользователя нет индивидуальных прав.', 'info');
+      delete next[key];
+      if (await DB.set('userPermissions', next) === false) return;
+      if (portalNickKey(root.dataset.settingsUser) === key) delete root.dataset.settingsUser;
+      logAction('Сбросил индивидуальные права пользователя: ' + nick);
+      toast('Индивидуальные права сброшены', 'ok');
+      buildNav();
+      render();
+    });
+
+    root.querySelectorAll('[data-load-user-perm]').forEach(button => {
+      button.addEventListener('click', () => {
+        root.dataset.settingsUser = button.dataset.loadUserPerm;
+        renderSettings(root);
+      });
+    });
+    root.querySelectorAll('[data-reset-user-perm]').forEach(button => {
+      button.addEventListener('click', async () => {
+        if (!canManageRoles()) return toast('Нет прав управлять ролями и правами.', 'err');
+        const key = portalNickKey(button.dataset.resetUserPerm);
+        if (!key) return;
+        const next = readUserPermissionsStore();
+        delete next[key];
+        if (await DB.set('userPermissions', next) === false) return;
+        if (portalNickKey(root.dataset.settingsUser) === key) delete root.dataset.settingsUser;
+        logAction('Сбросил индивидуальные права пользователя: ' + (button.dataset.loadUserPerm || key));
+        toast('Индивидуальные права сброшены', 'ok');
+        buildNav();
+        render();
+      });
+    });
+  }
+}
+
 /* ============================  ЛОГИ ДЕЙСТВИЙ  ============================ */
 function renderLogs(root) {
   const logs = DB.get('logs', []) || [];
@@ -4372,6 +4745,7 @@ function renderChat(root) {
   if (!state.user) return;
   const isAdmin = canEditAll();
   const isUser = !isAdmin; // Судья/Insp/Губернатор — создают тикеты
+  const canWrite = canWriteContent();
   const tickets = (DB.get('chatTickets', []) || [])
     .filter(t => t && Array.isArray(t.messages) && (isAdmin || t.authorNick === state.user.nick))
     .slice().sort((a, b) => b.createdAt - a.createdAt);
@@ -4382,7 +4756,7 @@ function renderChat(root) {
     '<p>' + (isAdmin ? 'Обращения сотрудников и судей. Выберите тикет и ответьте.' : 'Напишите следящим — они ответят в этом окне.') + '</p></div>' +
     '<div class="chat-layout">' +
       '<div class="chat-list glass" id="ticketList">' +
-        (isUser ? '<button class="btn btn-primary btn-sm full-w" id="newTicket" style="margin-bottom:10px">+ Новое обращение</button>' : '') +
+        (isUser && canWrite ? '<button class="btn btn-primary btn-sm full-w" id="newTicket" style="margin-bottom:10px">+ Новое обращение</button>' : '') +
         (tickets.length ? tickets.map(t => {
           const unread = isUser ? t.messages.filter(m => m.from === 'admin' && !m.readByUser).length : 0;
           return '<div class="chat-ticket' + (active?.id === t.id ? ' active' : '') + '" data-id="' + esc(t.id) + '">' +
@@ -4392,8 +4766,11 @@ function renderChat(root) {
         }).join('') : '<div class="muted" style="font-size:12.5px;padding:10px">Обращений пока нет</div>') +
       '</div>' +
       '<div class="chat-window glass" id="chatWindow">' +
-        (active ? renderChatWindow(active, isAdmin) :
-          '<div class="chat-empty">' + icon(NAV_ICONS.chat) + '<span>' + (isAdmin ? 'Выберите обращение слева' : 'Создайте новое обращение') + '</span></div>') +
+        (active ? renderChatWindow(active, isAdmin, canWrite) :
+          '<div class="chat-empty">' + icon(NAV_ICONS.chat) + '<span>' +
+            (!canWrite ? 'Отправка сообщений недоступна: нет права can_write' :
+              isAdmin ? 'Выберите обращение слева' : 'Создайте новое обращение') +
+          '</span></div>') +
       '</div>' +
     '</div>';
 
@@ -4417,12 +4794,12 @@ function renderChat(root) {
           if (m && m.from === 'admin' && !m.readByUser) { m.readByUser = true; changed = true; }
         });
       }
-      if (changed) DB.set('chatTickets', allTickets);
+      if (changed && canWrite) DB.set('chatTickets', allTickets);
     }
   }
 }
 
-function renderChatWindow(t, isAdmin) {
+function renderChatWindow(t, isAdmin, canWrite = true) {
   const myFrom = isAdmin ? 'admin' : 'user';
   return '<div class="chat-head">' + esc(t.authorNick) + ' · ' + esc(t.authorRole) +
     ' <span class="status-pill violet" style="margin-left:auto">' + esc(t.subject) + '</span></div>' +
@@ -4432,15 +4809,18 @@ function renderChatWindow(t, isAdmin) {
       '<div class="msg-meta">' + esc(m.nick) + ' · ' + esc(m.role) + ' · ' + new Date(m.time).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + '</div>' +
       esc(m.text) + '</div>'
     ).join('') : '<div class="muted" style="text-align:center">Сообщений нет</div>') + '</div>' +
-    '<div class="chat-input-row"><input type="text" id="chatInput" maxlength="1000" placeholder="Введите сообщение...">' +
-    '<button class="btn btn-primary btn-sm" id="sendMsg">Отправить</button></div>';
+    (canWrite
+      ? '<div class="chat-input-row"><input type="text" id="chatInput" maxlength="1000" placeholder="Введите сообщение...">' +
+        '<button class="btn btn-primary btn-sm" id="sendMsg">Отправить</button></div>'
+      : '<div class="muted" style="padding:12px;text-align:center;font-size:13px">Отправка сообщений недоступна: нет права can_write.</div>');
 }
 
 function sendChatMsg() {
+  if (!state.user || !canWriteContent()) return toast('Нет прав писать в чат.', 'err');
   const input = $('#chatInput');
+  if (!input) return;
   const text = clip(input.value.trim(), 1000);
   if (!text) return;
-  if (!state.user) return;
   const tickets = DB.get('chatTickets', []);
   const t = tickets.find(x => x.id === state.currentTicket);
   if (!t || !Array.isArray(t.messages)) return;
@@ -4454,6 +4834,7 @@ function sendChatMsg() {
 
 function newTicketModal() {
   if (!state.user || hasFullAccess()) return;
+  if (!canWriteContent()) return toast('Нет прав писать в чат.', 'err');
   openModal(
     '<h3>Новое обращение к следящим</h3>' +
     '<form id="tForm"><input type="text" id="tSubject" maxlength="100" placeholder="Тема обращения" required>' +
@@ -4465,6 +4846,7 @@ function newTicketModal() {
   $('#tForm').addEventListener('submit', e => {
     e.preventDefault();
     if (!state.user || hasFullAccess()) return;
+    if (!canWriteContent()) return toast('Нет прав писать в чат.', 'err');
     const subject = clip($('#tSubject').value.trim(), 100);
     const text = clip($('#tText').value.trim(), 1000);
     if (!subject || !text) return toast('Заполните тему и сообщение', 'err');
@@ -4559,6 +4941,13 @@ function createCloudSync() {
   }
 
   function normalizeCloudValue(key, value) {
+    if (CLOUD_OBJECT_KEYS.includes(key)) {
+      if (value === null || value === undefined) return { ok: true, value: {} };
+      const restored = restoreFirebaseArrays(value);
+      if (isPlainObject(restored)) return { ok: true, value: restored };
+      console.error('[Firebase] Некорректный формат облачного раздела «' + key + '».');
+      return { ok: false };
+    }
     if (key === 'orgQuestionCategories' || key === 'lawsuitCategories') {
       const normalizeCategories = key === 'lawsuitCategories'
         ? normalizeLawsuitCategories
